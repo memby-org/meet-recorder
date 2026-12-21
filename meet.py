@@ -1,0 +1,1193 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# dependencies = ["google-genai", "pywebview", "markdown", "httpx", "icalendar", "recurring-ical-events",
+#   "pyobjc-framework-Cocoa; sys_platform == 'darwin'"]
+# ///
+"""meet: record meetings (mic + call audio) and turn them into notes with Gemini.
+
+  meet              open the app (record, see status, browse all transcripts)
+  meet file.m4a     transcribe an existing recording in Terminal (no window)
+  meet --setup      install dependencies and build the audio helper (used by the installer)
+
+Files (MEET_DIR, default ~/Desktop/MeetingNotes):
+  recordings/<id>.m4a     audio
+  notes/<id>.md           notes + transcript
+  notes/<id>.json         meeting info (name, time, status)
+"""
+import json, os, re, shutil, subprocess, sys, threading, time
+from datetime import datetime
+from pathlib import Path
+
+def bundled(name):
+    """Path of a binary shipped inside Meet.app, or None when running as a script."""
+    base = getattr(sys, "_MEIPASS", None)
+    if base and (Path(base) / name).exists():
+        return str(Path(base) / name)
+    return None
+
+
+FFMPEG = bundled("bin/ffmpeg") or "ffmpeg"
+CONFIG = Path("~/.config/meet/config.json").expanduser()
+KEYCHAIN_SERVICE = "meet-gemini-api-key"
+DEFAULTS = {"mic": "default", "sys": "system", "model": "gemini-2.5-pro",
+            "folder": "~/Desktop/MeetingNotes", "me": ""}
+
+
+def load_config():
+    try:
+        return json.loads(CONFIG.read_text())
+    except Exception:
+        return {}
+
+
+def save_config(**kw):
+    cfg = {**load_config(), **kw}
+    cfg = {k: v for k, v in cfg.items() if v not in (None, "")}
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG.write_text(json.dumps(cfg, indent=2))
+    try:
+        CONFIG.chmod(0o600)  # holds the private calendar link
+    except Exception:
+        pass
+
+
+def apply_settings():
+    """Settings screen > environment variables > defaults."""
+    global MIC, SYS, MODEL, OUT, REC, NOTES, LOGS, ME
+    cfg = load_config()
+    MIC = cfg.get("mic") or os.environ.get("MEET_MIC") or DEFAULTS["mic"]
+    SYS = cfg.get("sys") or os.environ.get("MEET_SYS") or DEFAULTS["sys"]
+    MODEL = cfg.get("model") or os.environ.get("GEMINI_MODEL") or DEFAULTS["model"]
+    OUT = Path(cfg.get("folder") or os.environ.get("MEET_DIR") or DEFAULTS["folder"]).expanduser()
+    REC, NOTES, LOGS = OUT / "recordings", OUT / "notes", OUT / ".logs"
+    ME = cfg.get("me") or first_name() or "the user"
+
+
+def get_key():
+    try:
+        r = subprocess.run(["security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"],
+                           capture_output=True, text=True)
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip()
+    except FileNotFoundError:
+        pass
+    return os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+
+
+def set_key(key):
+    import getpass
+    r = subprocess.run(["security", "add-generic-password", "-U", "-a", getpass.getuser(),
+                        "-s", KEYCHAIN_SERVICE, "-w", key], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(r.stderr.strip() or "Could not save the key to Keychain.")
+
+
+def first_name():
+    try:
+        import pwd
+        n = pwd.getpwuid(os.getuid()).pw_gecos.split(",")[0].split()
+        return n[0] if n else ""
+    except Exception:
+        return ""
+
+
+def list_audio_devices():
+    r = subprocess.run([FFMPEG, "-hide_banner", "-f", "avfoundation", "-list_devices", "true", "-i", ""],
+                       capture_output=True, text=True)
+    out, audio = [], False
+    for line in r.stderr.splitlines():
+        if "audio devices" in line:
+            audio = True
+            continue
+        m = re.search(r"\]\s*\[(\d+)\]\s*(.+)$", line)
+        if audio and m:
+            out.append(m.group(2).strip())
+    return out
+
+PROMPT = """You are given a meeting recording (Google Meet/Slack, mostly Lithuanian, sometimes English).
+The audio is STEREO: the LEFT channel is {me} (the user's own mic); the RIGHT channel is the
+other participants (call audio). Label left-channel speech "{me}".
+If speech is too faint or unclear, write "(neaišku)" instead of guessing words.
+Write the notes in the meeting's main language. Be precise; never invent tasks, names or dates
+that were not said.
+
+Output Markdown with exactly these sections:
+# <short meeting title>
+## Summary
+3-5 bullet points.
+## Decisions
+Bullets. Write "None" if none.
+## Tasks
+Checklist: `- [ ] Task — owner — deadline` (use "?" when owner/deadline not stated).
+## Key discussion points
+Bullets grouped by topic.
+## Open questions
+Bullets.
+## Transcript
+Verbatim transcript with timestamps [mm:ss] and speaker labels
+(real names if said, otherwise Speaker A, Speaker B...).
+Rules: use the fewest speakers that fit the voices. Write each utterance once; never repeat
+lines or invent speakers. Skip silence. A short meeting gets a short transcript.
+"""
+
+
+# ---------- storage ----------
+
+def ensure_dirs():
+    for d in (REC, NOTES, LOGS):
+        d.mkdir(parents=True, exist_ok=True)
+
+
+def slug(name):
+    s = re.sub(r"[^\w-]+", "-", name, flags=re.UNICODE).strip("-")
+    return s[:40] or "meeting"
+
+
+def meta_path(mid):
+    return NOTES / f"{mid}.json"
+
+
+def load_meta(mid):
+    try:
+        return json.loads(meta_path(mid).read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def save_meta(meta):
+    p = meta_path(meta["id"])
+    tmp = p.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(p)
+
+
+def update_meta(mid, **kw):
+    meta = load_meta(mid) or {"id": mid}
+    meta.update(kw)
+    save_meta(meta)
+    return meta
+
+
+def md_title(text):
+    m = re.search(r"^#\s+(.+)$", text, re.M)
+    return m.group(1).strip() if m else None
+
+
+def parse_stem_time(stem):
+    for fmt, n in (("%Y-%m-%d_%H%M%S", 17), ("%Y-%m-%d_%H%M", 15)):
+        try:
+            return datetime.strptime(stem[:n], fmt)
+        except ValueError:
+            pass
+    return None
+
+
+def migrate_legacy():
+    """Move old flat-folder files (<stamp>.m4a / <stamp>.md) into recordings/ and notes/."""
+    stems = {p.stem for p in OUT.glob("*.m4a")} | {p.stem for p in OUT.glob("*.md")}
+    for stem in stems:
+        audio, md = OUT / f"{stem}.m4a", OUT / f"{stem}.md"
+        if audio.exists():
+            shutil.move(str(audio), REC / audio.name)
+        text = ""
+        if md.exists():
+            text = md.read_text(encoding="utf-8", errors="replace")
+            shutil.move(str(md), NOTES / md.name)
+        if not meta_path(stem).exists():
+            t = parse_stem_time(stem) or datetime.fromtimestamp((REC / f"{stem}.m4a").stat().st_mtime
+                                                                if (REC / f"{stem}.m4a").exists() else time.time())
+            save_meta({"id": stem, "name": md_title(text) or f"Meeting {t:%m-%d %H:%M}", "started": t.isoformat(timespec="seconds"),
+                       "ended": None, "duration": None,
+                       "status": "done" if text else "stopped", "error": None})
+
+
+def recover_orphans():
+    """A meeting left 'recording'/'transcribing' means the app was closed mid-way."""
+    for p in NOTES.glob("*.json"):
+        meta = load_meta(p.stem)
+        if meta and meta.get("status") in ("recording", "transcribing"):
+            audio = REC / f"{p.stem}.m4a"
+            if audio.exists() and audio.stat().st_size > 0:
+                update_meta(p.stem, status="stopped", error="App closed before notes were made. Click Transcribe.")
+            else:
+                update_meta(p.stem, status="failed", error="Recording was not saved.")
+
+
+def snippet(text):
+    m = re.search(r"^##\s+(Summary|Santrauka)\s*\n+\s*[*-]\s+(.+)$", text, re.M | re.I)
+    return m.group(2).strip() if m else ""
+
+
+def list_meetings(q=""):
+    q = q.strip().lower()
+    out = []
+    for p in NOTES.glob("*.json"):
+        meta = load_meta(p.stem)
+        if not meta:
+            continue
+        md = NOTES / f"{p.stem}.md"
+        text = md.read_text(encoding="utf-8", errors="replace") if md.exists() else ""
+        if q and q not in text.lower() and q not in meta.get("name", "").lower():
+            continue
+        out.append({**meta, "snippet": snippet(text)})
+    out.sort(key=lambda m: m.get("started") or "", reverse=True)
+    return out
+
+
+def render_md(text):
+    import markdown
+    text = re.sub(r"^[*-]\s+([*-]\s+\[[ xX]\])", r"\1", text, flags=re.M)  # "*   - [ ]" -> "- [ ]"
+    html = markdown.markdown(text, extensions=["sane_lists", "nl2br"])
+    html = re.sub(r"<li>\s*\[ \]\s*", '<li class="task">', html)
+    html = re.sub(r"<li>\s*\[x\]\s*", '<li class="task done">', html, flags=re.I)
+    return html
+
+
+# ---------- transcription ----------
+
+def dedupe(text):
+    out, prev = [], None
+    for line in text.splitlines():
+        line = re.sub(r"((?:[^.!?\n]+[.!?]\s*){1,3}?)\1{2,}", r"\1", line)
+        if line.strip() and line == prev:
+            continue
+        out.append(line)
+        prev = line
+    return "\n".join(out)
+
+
+def loudness(path):
+    r = subprocess.run([FFMPEG, "-hide_banner", "-i", str(path), "-af", "volumedetect",
+                        "-f", "null", "-"], capture_output=True, text=True)
+    m = re.search(r"max_volume: (-?[\d.]+) dB", r.stderr)
+    return float(m.group(1)) if m else -91.0
+
+
+def transcribe(audio):
+    from google import genai
+    from google.genai import types
+    key = get_key()
+    if not key:
+        raise RuntimeError("No Gemini API key. Add it in Settings.")
+    client = genai.Client(api_key=key)
+    f = client.files.upload(file=str(audio))
+    while f.state and f.state.name == "PROCESSING":
+        time.sleep(3)
+        f = client.files.get(name=f.name)
+    if f.state and f.state.name == "FAILED":
+        raise RuntimeError("Gemini failed to process the audio.")
+    try:
+        resp = client.models.generate_content(model=MODEL, contents=[f, PROMPT.replace("{me}", ME)],
+            config=types.GenerateContentConfig(max_output_tokens=65536))
+    finally:
+        try:
+            client.files.delete(name=f.name)
+        except Exception:
+            pass
+    if not resp.text:
+        raise RuntimeError("Gemini returned no text.")
+    return dedupe(resp.text)
+
+
+# ---------- app logic ----------
+
+# ---------- system audio without BlackHole (Core Audio process tap, macOS 14.2+) ----------
+
+TAP_SWIFT = r'''
+import Foundation
+import CoreAudio
+import AudioToolbox
+
+// meet-audiotap <fifo>: captures all system audio output and writes raw float32 PCM to <fifo>.
+// First line on stdout: "FORMAT <rate> <channels>".
+
+func fail(_ msg: String, _ st: OSStatus = 0) -> Never {
+    FileHandle.standardError.write("meet-audiotap: \(msg) (status \(st))\n".data(using: .utf8)!)
+    exit(1)
+}
+guard CommandLine.arguments.count > 1 else { fail("usage: meet-audiotap <fifo>") }
+let outPath = CommandLine.arguments[1]
+signal(SIGPIPE, SIG_IGN)
+
+func defaultOutputUID() -> String {
+    var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultSystemOutputDevice,
+                                          mScope: kAudioObjectPropertyScopeGlobal,
+                                          mElement: kAudioObjectPropertyElementMain)
+    var dev = AudioObjectID(kAudioObjectUnknown)
+    var size = UInt32(MemoryLayout<AudioObjectID>.size)
+    var st = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &dev)
+    if st != noErr { fail("no default output device", st) }
+    addr.mSelector = kAudioDevicePropertyDeviceUID
+    var uid: Unmanaged<CFString>? = nil
+    size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+    st = AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &uid)
+    if st != noErr || uid == nil { fail("cannot read output device UID", st) }
+    return uid!.takeRetainedValue() as String
+}
+
+let desc = CATapDescription(stereoGlobalTapButExcludeProcesses: [])
+desc.uuid = UUID()
+desc.name = "Meet call audio"
+desc.isPrivate = true
+desc.muteBehavior = .unmuted
+
+var tapID = AudioObjectID(kAudioObjectUnknown)
+var st = AudioHardwareCreateProcessTap(desc, &tapID)
+if st != noErr { fail("cannot create audio tap (allow System Audio Recording for Terminal)", st) }
+
+let outUID = defaultOutputUID()
+let agg: [String: Any] = [
+    kAudioAggregateDeviceNameKey: "Meet-Tap",
+    kAudioAggregateDeviceUIDKey: UUID().uuidString,
+    kAudioAggregateDeviceMainSubDeviceKey: outUID,
+    kAudioAggregateDeviceIsPrivateKey: true,
+    kAudioAggregateDeviceIsStackedKey: false,
+    kAudioAggregateDeviceTapAutoStartKey: true,
+    kAudioAggregateDeviceSubDeviceListKey: [[kAudioSubDeviceUIDKey: outUID]],
+    kAudioAggregateDeviceTapListKey: [[kAudioSubTapDriftCompensationKey: true,
+                                       kAudioSubTapUIDKey: desc.uuid.uuidString]],
+]
+var aggID = AudioObjectID(kAudioObjectUnknown)
+st = AudioHardwareCreateAggregateDevice(agg as CFDictionary, &aggID)
+if st != noErr { AudioHardwareDestroyProcessTap(tapID); fail("cannot create aggregate device", st) }
+
+var fmtAddr = AudioObjectPropertyAddress(mSelector: kAudioTapPropertyFormat,
+                                         mScope: kAudioObjectPropertyScopeGlobal,
+                                         mElement: kAudioObjectPropertyElementMain)
+var asbd = AudioStreamBasicDescription()
+var fsize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+st = AudioObjectGetPropertyData(tapID, &fmtAddr, 0, nil, &fsize, &asbd)
+if st != noErr { fail("cannot read tap format", st) }
+if asbd.mFormatFlags & kAudioFormatFlagIsFloat == 0 || asbd.mBitsPerChannel != 32 { fail("unexpected tap format") }
+let channels = Int(asbd.mChannelsPerFrame)
+print("FORMAT \(Int(asbd.mSampleRate)) \(channels)")
+fflush(stdout)
+
+let fd = open(outPath, O_WRONLY)   // waits until ffmpeg opens the pipe
+if fd < 0 { fail("cannot open output pipe") }
+
+var procID: AudioDeviceIOProcID? = nil
+func cleanup() {
+    if let p = procID { AudioDeviceStop(aggID, p); AudioDeviceDestroyIOProcID(aggID, p) }
+    AudioHardwareDestroyAggregateDevice(aggID)
+    AudioHardwareDestroyProcessTap(tapID)
+}
+
+let writeQueue = DispatchQueue(label: "meet.write")
+let ioQueue = DispatchQueue(label: "meet.io", qos: .userInteractive)
+st = AudioDeviceCreateIOProcIDWithBlock(&procID, aggID, ioQueue) { _, inData, _, _, _ in
+    let abl = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inData))
+    var data = Data()
+    if abl.count == 1 {
+        guard let p = abl[0].mData else { return }
+        data = Data(bytes: p, count: Int(abl[0].mDataByteSize))
+    } else if abl.count > 1 {
+        let n = abl.count, frames = Int(abl[0].mDataByteSize) / 4
+        var out = [Float](repeating: 0, count: frames * n)
+        for c in 0..<n {
+            guard let p = abl[c].mData?.assumingMemoryBound(to: Float.self) else { continue }
+            for i in 0..<frames { out[i * n + c] = p[i] }
+        }
+        data = out.withUnsafeBufferPointer { Data(buffer: $0) }
+    }
+    if data.isEmpty { return }
+    writeQueue.async {
+        data.withUnsafeBytes { raw in
+            var off = 0
+            while off < raw.count {
+                let w = write(fd, raw.baseAddress! + off, raw.count - off)
+                if w <= 0 { cleanup(); exit(0) }   // ffmpeg closed the pipe: recording stopped
+                off += w
+            }
+        }
+    }
+}
+if st != noErr { cleanup(); fail("cannot create IO proc", st) }
+st = AudioDeviceStart(aggID, procID)
+if st != noErr { cleanup(); fail("cannot start capture", st) }
+
+signal(SIGTERM, SIG_IGN); signal(SIGINT, SIG_IGN)
+let sources = [SIGTERM, SIGINT].map { sig -> DispatchSourceSignal in
+    let s = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+    s.setEventHandler { cleanup(); exit(0) }
+    s.resume()
+    return s
+}
+dispatchMain()
+'''
+
+TAP_PLIST = '''<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>local.meet.audiotap</string>
+<key>CFBundleName</key><string>Meet audio tap</string>
+<key>NSAudioCaptureUsageDescription</key><string>Meet records the call audio of your meetings.</string>
+</dict></plist>'''
+
+TAP = {"status": "not checked", "path": None}
+
+
+def mac_version():
+    import platform
+    try:
+        return tuple(int(x) for x in platform.mac_ver()[0].split("."))
+    except Exception:
+        return ()
+
+
+def build_tap():
+    """Compile the helper once (needs macOS 14.2+ and Apple's command line tools)."""
+    import hashlib, tempfile
+    try:
+        if bundled("bin/meet-audiotap"):
+            TAP.update(status="ready", path=bundled("bin/meet-audiotap"))
+            return TAP
+        v = mac_version()
+        if not v:
+            raise RuntimeError("only works on macOS")
+        if v < (14, 2):
+            raise RuntimeError(f"needs macOS 14.2+, this Mac has {'.'.join(map(str, v))}")
+        if not shutil.which("swiftc"):
+            raise RuntimeError("Apple command line tools missing: run  xcode-select --install")
+        h = hashlib.sha1(TAP_SWIFT.encode()).hexdigest()[:10]
+        out = CONFIG.parent / "bin" / f"meet-audiotap-{h}"
+        if not out.exists():
+            TAP["status"] = "building"
+            out.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory() as d:
+                src, plist = Path(d) / "main.swift", Path(d) / "Info.plist"
+                src.write_text(TAP_SWIFT)
+                plist.write_text(TAP_PLIST)
+                r = subprocess.run(["swiftc", "-O", "-o", str(out), str(src), "-Xlinker", "-sectcreate",
+                                    "-Xlinker", "__TEXT", "-Xlinker", "__info_plist", "-Xlinker", str(plist)],
+                                   capture_output=True, text=True, timeout=600)
+                if r.returncode != 0:
+                    raise RuntimeError("build failed: " + (r.stderr.strip()[-300:] or "unknown error"))
+        TAP.update(status="ready", path=str(out))
+    except Exception as e:
+        TAP.update(status=f"unavailable: {e}", path=None)
+    return TAP
+
+
+def start_tap(fifo, log):
+    """Start the helper; returns (process, rate, channels)."""
+    p = subprocess.Popen([TAP["path"], str(fifo)], stdout=subprocess.PIPE, stderr=log)
+    import select
+    ready, _, _ = select.select([p.stdout], [], [], 60)  # first run may wait for the permission prompt
+    line = p.stdout.readline().decode(errors="replace").strip() if ready else ""
+    m = re.match(r"FORMAT (\d+) (\d+)", line)
+    if not m:
+        p.kill()
+        raise RuntimeError("System audio capture did not start (check System Settings > Privacy & Security > "
+                           "Screen & System Audio Recording for Terminal).")
+    return p, m.group(1), m.group(2)
+
+
+class Recorder:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.proc = None
+        self.mid = None
+        self.started = None
+        self.transcribing = set()
+        self.on_change = lambda: None
+
+    def state(self):
+        with self.lock:
+            return {
+                "recording": self.proc is not None,
+                "id": self.mid, "name": (load_meta(self.mid) or {}).get("name") if self.mid else None,
+                "started": self.started,
+                "transcribing": sorted(self.transcribing),
+            }
+
+    def start(self, name):
+        with self.lock:
+            if self.proc:
+                return {"ok": False, "error": "Already recording."}
+            ensure_dirs()
+            now = datetime.now()
+            name = name.strip() or f"Meeting {now:%H:%M}"
+            mid = f"{now:%Y-%m-%d_%H%M%S}_{slug(name)}"
+            audio = REC / f"{mid}.m4a"
+            log = open(LOGS / f"{mid}.log", "wb")
+            tap, fifo, source = None, None, SYS
+            if SYS == "system":
+                try:
+                    if TAP["status"] != "ready":
+                        build_tap()
+                    if TAP["status"] != "ready":
+                        raise RuntimeError(TAP["status"])
+                    fifo = LOGS / f"{mid}.fifo"
+                    os.mkfifo(fifo)
+                    tap, rate, ch = start_tap(fifo, log)
+                    sys_in = ["-thread_queue_size", "4096", "-f", "f32le", "-ar", rate, "-ac", ch, "-i", str(fifo)]
+                except Exception as e:
+                    if fifo and fifo.exists():
+                        fifo.unlink()
+                    fifo = None
+                    if "BlackHole 2ch" not in list_audio_devices():
+                        log.close()
+                        return {"ok": False, "error": f"Could not capture call audio: {e}"}
+                    source = "BlackHole 2ch"  # fallback to the old setup
+            if source != "system":
+                sys_in = ["-f", "avfoundation", "-i", f":{source}"]
+            proc = subprocess.Popen([
+                FFMPEG, "-hide_banner", "-loglevel", "error",
+                "-thread_queue_size", "4096", "-f", "avfoundation", "-i", f":{MIC}",
+                *sys_in,
+                "-filter_complex",
+                "[0:a]aformat=sample_rates=48000:channel_layouts=mono[m];"
+                "[1:a]aformat=sample_rates=48000:channel_layouts=mono[s];"
+                "[m][s]amerge=inputs=2[a]",
+                "-map", "[a]", "-ar", "16000", "-c:a", "aac", "-b:a", "64k", str(audio),
+            ], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=log)
+        time.sleep(1.5)
+        if proc.poll() is not None:
+            if tap:
+                tap.terminate()
+            if fifo and fifo.exists():
+                fifo.unlink()
+            log.close()
+            err = (LOGS / f"{mid}.log").read_text(errors="replace").strip()[-400:]
+            return {"ok": False, "error": f"Could not start recording. {err or 'Check audio devices.'}"}
+        with self.lock:
+            self.proc, self.mid, self.started = proc, mid, time.time()
+            self._log, self._tap, self._fifo = log, tap, fifo
+        save_meta({"id": mid, "name": name, "started": now.isoformat(timespec="seconds"),
+                   "ended": None, "duration": None, "status": "recording", "error": None,
+                   "call_audio": "system" if tap else source})
+        self.on_change()
+        return {"ok": True, "id": mid}
+
+    def stop(self, transcribe_after=True):
+        with self.lock:
+            proc, mid, started = self.proc, self.mid, self.started
+            if not proc:
+                return {"ok": False, "error": "Not recording."}
+            self.proc = self.mid = self.started = None
+        try:
+            proc.stdin.write(b"q")
+            proc.stdin.flush()
+            proc.wait(timeout=15)
+        except Exception:
+            proc.terminate()
+            proc.wait()
+        if self._tap:
+            self._tap.terminate()
+            try:
+                self._tap.wait(timeout=5)
+            except Exception:
+                self._tap.kill()
+        if self._fifo and self._fifo.exists():
+            self._fifo.unlink()
+        self._log.close()
+        update_meta(mid, ended=datetime.now().isoformat(timespec="seconds"),
+                    duration=int(time.time() - started), status="stopped")
+        if transcribe_after:
+            self.process(mid)
+        self.on_change()
+        return {"ok": True, "id": mid}
+
+    def process(self, mid):
+        with self.lock:
+            if mid in self.transcribing:
+                return {"ok": False, "error": "Already transcribing."}
+            self.transcribing.add(mid)
+        update_meta(mid, status="transcribing", error=None)
+        threading.Thread(target=self._process, args=(mid,), daemon=True).start()
+        self.on_change()
+        return {"ok": True}
+
+    def _process(self, mid):
+        audio = REC / f"{mid}.m4a"
+        try:
+            if not audio.exists():
+                raise RuntimeError("Recording file is missing.")
+            if loudness(audio) < -50:
+                raise RuntimeError("Recording is silent. Turn on Terminal in System Settings > "
+                                   "Privacy & Security > Microphone, then restart Terminal.")
+            text = transcribe(audio)
+            (NOTES / f"{mid}.md").write_text(text, encoding="utf-8")
+            update_meta(mid, status="done", error=None, model=MODEL)
+        except Exception as e:
+            update_meta(mid, status="failed", error=str(e)[:500])
+        finally:
+            with self.lock:
+                self.transcribing.discard(mid)
+            self.on_change()
+
+
+# ---------- calendar (Google Calendar via its private iCal link) ----------
+
+def parse_events(ics_bytes, day=None):
+    """Today's timed events from an .ics feed, recurring ones included, in local time."""
+    import icalendar, recurring_ical_events
+    from datetime import timedelta
+    day = day or datetime.now()
+    start = day.replace(hour=0, minute=0, second=0, microsecond=0)
+    cal = icalendar.Calendar.from_ical(ics_bytes)
+    out = []
+    for ev in recurring_ical_events.of(cal).between(start, start + timedelta(days=1)):
+        s, e = ev.get("DTSTART"), ev.get("DTEND")
+        if not s or not isinstance(s.dt, datetime):
+            continue  # skip all-day events
+        if str(ev.get("STATUS", "")).upper() == "CANCELLED":
+            continue
+        st = s.dt.astimezone().replace(tzinfo=None) if s.dt.tzinfo else s.dt
+        en = (e.dt.astimezone().replace(tzinfo=None) if e and e.dt.tzinfo else e.dt) if e else st + timedelta(minutes=30)
+        out.append({"uid": f"{ev.get('UID', '')}@{st.isoformat()}", "title": str(ev.get("SUMMARY", "Meeting")).strip(),
+                    "start": st.isoformat(timespec="minutes"), "end": en.isoformat(timespec="minutes")})
+    out.sort(key=lambda x: x["start"])
+    return out
+
+
+class Calendar:
+    def __init__(self):
+        self.events, self.error, self.fetched = [], None, 0
+        self.dismissed, self.recorded = set(), set()
+        self.lock = threading.Lock()
+
+    @property
+    def url(self):
+        return load_config().get("ics_url")
+
+    def refresh(self):
+        url = self.url
+        if not url:
+            self.events, self.error = [], None
+            return
+        try:
+            import httpx
+            r = httpx.get(url, timeout=15, follow_redirects=True)
+            r.raise_for_status()
+            evs = parse_events(r.content)
+            with self.lock:
+                self.events, self.error, self.fetched = evs, None, time.time()
+        except Exception as e:
+            self.error = f"Could not load calendar: {str(e)[:160]}"
+
+    def loop(self, on_change):
+        while True:
+            self.refresh()
+            on_change()
+            for _ in range(10):  # re-check 'meeting starting now' every 30 s, refetch every 5 min
+                time.sleep(30)
+                on_change()
+
+    def now_event(self):
+        now = datetime.now()
+        with self.lock:
+            for ev in self.events:
+                st, en = datetime.fromisoformat(ev["start"]), datetime.fromisoformat(ev["end"])
+                live = (st - now).total_seconds() <= 60 and now < en and (now - st).total_seconds() < 15 * 60
+                if live and ev["uid"] not in self.dismissed and ev["uid"] not in self.recorded:
+                    return ev
+        return None
+
+    def find(self, uid):
+        with self.lock:
+            return next((e for e in self.events if e["uid"] == uid), None)
+
+
+class Api:
+    """Methods callable from the page as window.pywebview.api.<name>()."""
+
+    def __init__(self, rec, cal):
+        self._rec = rec
+        self._cal = cal
+        self._main = None
+
+    def status(self):
+        ev = self._cal.now_event()
+        return {**self._rec.state(), "now_event": ev}
+
+    def start(self, name=""):
+        return self._rec.start(name or "")
+
+    def start_event(self, uid):
+        ev = self._cal.find(uid)
+        if not ev:
+            return {"ok": False, "error": "Event not found."}
+        r = self._rec.start(ev["title"])
+        if r.get("ok"):
+            self._cal.recorded.add(uid)
+            update_meta(r["id"], event=ev)
+        return r
+
+    def dismiss_event(self, uid):
+        self._cal.dismissed.add(uid)
+        self._rec.on_change()
+
+    def stop(self):
+        return self._rec.stop()
+
+    def list(self, q=""):
+        return list_meetings(q or "")
+
+    def get(self, mid):
+        meta = load_meta(mid)
+        if not meta:
+            return None
+        md = NOTES / f"{mid}.md"
+        text = md.read_text(encoding="utf-8", errors="replace") if md.exists() else ""
+        return {**meta, "html": render_md(text) if text else "", "has_audio": (REC / f"{mid}.m4a").exists()}
+
+    def retry(self, mid):
+        return self._rec.process(mid)
+
+    def rename(self, mid, name):
+        name = (name or "").strip()
+        if name:
+            update_meta(mid, name=name)
+        return {"ok": bool(name)}
+
+    def copy(self, mid):
+        md = NOTES / f"{mid}.md"
+        if md.exists():
+            subprocess.run(["pbcopy"], input=md.read_bytes())
+            return {"ok": True}
+        return {"ok": False}
+
+    def reveal(self, mid):
+        target = NOTES / f"{mid}.md"
+        if not target.exists():
+            target = REC / f"{mid}.m4a"
+        subprocess.run(["open", "-R", str(target)] if target.exists() else ["open", str(OUT)])
+
+    def show_main(self):
+        if self._main:
+            self._main.show()
+            self._main.restore()
+
+    def user(self):
+        return {"name": ME if ME != "the user" else ""}
+
+    def settings(self):
+        key = get_key() or ""
+        cfg = load_config()
+        try:
+            devices = list_audio_devices()
+        except Exception:
+            devices = []
+        return {"key_set": bool(key), "key_hint": key[-4:] if key else "",
+                "model": MODEL, "mic": MIC, "sys": SYS, "me": ME if ME != "the user" else "",
+                "folder": str(OUT).replace(str(Path.home()), "~"), "tap": TAP["status"], "calendar": bool(cfg.get("ics_url")),
+                "devices": devices}
+
+    def save_settings(self, d):
+        d = d or {}
+        if self._rec.state()["recording"]:
+            return {"ok": False, "error": "Stop the recording before changing settings."}
+        try:
+            if (d.get("key") or "").strip():
+                set_key(d["key"].strip())
+            save_config(model=(d.get("model") or "").strip(), mic=d.get("mic"), sys=d.get("sys"),
+                        me=(d.get("me") or "").strip(), folder=(d.get("folder") or "").strip())
+            apply_settings()
+            ensure_dirs()
+            migrate_legacy()
+        except Exception as e:
+            return {"ok": False, "error": str(e)[:300]}
+        if "ics" in d and (d["ics"] or "").strip():
+            r = self.set_calendar(d["ics"])
+            if not r["ok"]:
+                return r
+        return {"ok": True}
+
+    def open_key_page(self):
+        subprocess.run(["open", "https://aistudio.google.com/apikey"])
+
+    def test_key(self, key=""):
+        from google import genai
+        key = (key or "").strip() or get_key()
+        if not key:
+            return {"ok": False, "error": "No key entered."}
+        try:
+            genai.Client(api_key=key).models.get(model=MODEL)
+            return {"ok": True, "msg": f"Key works with {MODEL}."}
+        except Exception as e:
+            return {"ok": False, "error": str(e)[:300]}
+
+    def calendar(self):
+        now = datetime.now().isoformat(timespec="minutes")
+        with self._cal.lock:
+            evs = [e for e in self._cal.events if e["end"] > now]
+        return {"connected": bool(self._cal.url), "error": self._cal.error,
+                "events": [{**e, "recorded": e["uid"] in self._cal.recorded} for e in evs]}
+
+    def set_calendar(self, url):
+        url = (url or "").strip()
+        if url and not re.match(r"^https://calendar\.google\.com/calendar/ical/.+\.ics$", url):
+            return {"ok": False, "error": "Paste the 'Secret address in iCal format' link (ends with .ics)."}
+        save_config(ics_url=url or None)
+        self._cal.refresh()
+        self._rec.on_change()
+        return {"ok": not self._cal.error, "error": self._cal.error}
+
+
+# ---------- UI ----------
+
+MAIN_HTML = r"""<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+:root{--bg:#05060a;--glass:rgba(255,255,255,.035);--glass2:rgba(255,255,255,.06);--edge:rgba(255,255,255,.08);--edge2:rgba(140,150,255,.22);
+--text:#eceef5;--dim:#a7abbd;--muted:#6c7086;--blue:#5b6cff;--violet:#8a5cff;--rec:#ff4d5e;--warn:#f5b043;--ok:#5ee0a0}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;font:13.5px/1.55 -apple-system,BlinkMacSystemFont,"SF Pro Text","Inter",sans-serif;color:var(--text);-webkit-font-smoothing:antialiased;
+background:radial-gradient(1200px 600px at 95% -10%,rgba(72,60,255,.35),transparent 60%),radial-gradient(900px 500px at -10% 110%,rgba(40,90,255,.18),transparent 60%),var(--bg);overflow:hidden}
+::selection{background:rgba(91,108,255,.45)}
+.app{display:grid;grid-template-columns:268px 1fr;gap:10px;height:100vh;padding:10px}
+.panel{background:var(--glass);border:1px solid var(--edge);border-radius:18px;backdrop-filter:blur(30px);-webkit-backdrop-filter:blur(30px);min-height:0}
+aside{display:flex;flex-direction:column;-webkit-user-select:none;cursor:default}
+.brand{display:flex;align-items:center;gap:9px;padding:16px 16px 10px;font-weight:600;letter-spacing:.01em}
+.logo{width:22px;height:22px;border-radius:50%;background:conic-gradient(from 200deg,#7cf,#6b5cff,#e07cff,#7cf);box-shadow:0 0 14px rgba(110,100,255,.6)}
+.newbtn{margin:4px 12px 10px;display:flex;align-items:center;gap:8px;padding:9px 12px;border-radius:12px;background:var(--glass2);border:1px solid var(--edge);color:var(--text);font-weight:500}
+.newbtn:hover{border-color:var(--edge2)}
+.livebtn{color:var(--rec);border-color:rgba(255,77,94,.35);background:rgba(255,77,94,.08)}
+input{width:100%;padding:9px 12px;border:1px solid var(--edge);border-radius:12px;background:rgba(255,255,255,.04);color:var(--text);font:inherit;outline:none;transition:border-color .15s,box-shadow .15s}
+input::placeholder{color:var(--muted)}input:focus{border-color:var(--edge2);box-shadow:0 0 0 4px rgba(91,108,255,.12)}
+.search{padding:0 12px 6px}
+.list{overflow:auto;flex:1;padding:4px 8px 14px}
+.grp{padding:12px 10px 4px;font-size:11px;color:var(--muted);font-weight:500}
+.item{padding:7px 10px;border-radius:10px;display:flex;align-items:center;gap:8px;color:var(--dim)}
+.item:hover{background:rgba(255,255,255,.04);color:var(--text)}.item.sel{background:var(--glass2);color:var(--text);box-shadow:inset 0 0 0 1px var(--edge)}
+.item .t{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sd{width:6px;height:6px;border-radius:50%;flex-shrink:0}
+.s-recording,.s-failed{background:var(--rec)}.s-transcribing,.s-stopped{background:var(--warn)}
+.item .d{font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
+button{font:inherit;cursor:default;border:1px solid var(--edge);background:var(--glass2);color:var(--text);padding:7px 14px;border-radius:999px;transition:border-color .15s,background .15s}
+button:hover{border-color:var(--edge2);background:rgba(255,255,255,.09)}button:disabled{opacity:.45}
+.go{background:linear-gradient(135deg,var(--blue),var(--violet));border:0;font-weight:600;box-shadow:0 6px 24px rgba(91,108,255,.35)}
+.go:hover{filter:brightness(1.1);background:linear-gradient(135deg,var(--blue),var(--violet))}
+.stopb{background:rgba(255,77,94,.14);border-color:rgba(255,77,94,.4);color:#ff8a96;font-weight:600;padding:10px 22px}
+main{position:relative;overflow:auto;border-color:var(--edge2);box-shadow:0 0 80px rgba(70,80,255,.10),inset 0 1px 0 rgba(255,255,255,.04)}
+.home{min-height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:40px 24px;text-align:center}
+.orb{width:104px;height:104px;border-radius:50%;position:relative;margin-bottom:26px;
+background:radial-gradient(circle at 32% 28%,rgba(255,255,255,.95),rgba(255,255,255,0) 22%),conic-gradient(from 0deg,#5ad1ff,#5b6cff,#b56cff,#ff8ad8,#ffd39a,#5ad1ff);
+box-shadow:0 0 0 1px rgba(255,255,255,.25) inset,0 10px 60px rgba(91,108,255,.55),0 0 120px rgba(138,92,255,.35);animation:spin 14s linear infinite}
+.orb:after{content:"";position:absolute;inset:7px;border-radius:50%;background:radial-gradient(circle at 60% 70%,rgba(20,24,60,.55),rgba(20,24,60,.05) 70%);backdrop-filter:blur(6px)}
+.orb.rec{background:radial-gradient(circle at 32% 28%,rgba(255,255,255,.9),rgba(255,255,255,0) 22%),conic-gradient(from 0deg,#ff4d5e,#ff8a5c,#ff4da6,#b56cff,#ff4d5e);
+box-shadow:0 0 0 1px rgba(255,255,255,.25) inset,0 10px 60px rgba(255,77,94,.5),0 0 120px rgba(255,77,94,.3);animation:spin 6s linear infinite,breathe 2.4s ease-in-out infinite}
+@keyframes spin{to{transform:rotate(360deg)}}@keyframes breathe{50%{transform:scale(1.06) rotate(180deg)}}
+.hello{font-size:28px;font-weight:300;letter-spacing:-.02em;line-height:1.25}.hello b{font-weight:600}
+.hello2{font-size:28px;font-weight:300;letter-spacing:-.02em;color:var(--dim);margin-bottom:28px}
+.timer{font-size:56px;font-weight:200;letter-spacing:-.03em;font-variant-numeric:tabular-nums;line-height:1;margin:4px 0 10px}
+.compose{display:flex;gap:8px;width:min(520px,100%);padding:6px;border:1px solid var(--edge);border-radius:999px;background:rgba(255,255,255,.04)}
+.compose input{border:0;background:transparent;box-shadow:none;padding-left:16px}
+.chips{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;margin-top:22px;max-width:640px}
+.chip{display:inline-flex;align-items:center;gap:7px;padding:7px 13px;font-size:12.5px;color:var(--dim)}
+.chip:hover{color:var(--text)}.chip .ic{width:7px;height:7px;border-radius:50%;background:var(--blue);box-shadow:0 0 8px var(--blue)}
+.chip.now .ic{background:var(--rec);box-shadow:0 0 8px var(--rec)}.chip.done{opacity:.45}
+.chip b{font-weight:600;color:var(--text);font-variant-numeric:tabular-nums}
+.cal{margin-top:18px;width:min(520px,100%);text-align:left;font-size:12.5px;color:var(--dim);background:rgba(255,255,255,.03);border:1px solid var(--edge);border-radius:14px;padding:14px}
+.cal ol{margin:6px 0 10px;padding-left:18px}.cal .row{display:flex;gap:8px;margin-top:8px}
+.gear{margin:6px 10px 12px;padding:9px 12px;border-radius:12px;color:var(--dim);display:flex;gap:8px;align-items:center}
+.gear:hover,.gear.on{background:rgba(255,255,255,.05);color:var(--text)}
+.set{max-width:620px;margin:0 auto;padding:48px 44px 96px}.set h1{font-size:30px;font-weight:300;letter-spacing:-.025em;margin:0 0 28px}
+.field{margin-bottom:20px}.field label{display:block;font-size:12px;color:var(--dim);margin-bottom:7px;font-weight:500}
+.field .row{display:flex;gap:8px}.field .help{font-size:12px;color:var(--muted);margin-top:6px}.field .help a{color:var(--dim)}
+select{width:100%;padding:9px 12px;border:1px solid var(--edge);border-radius:12px;background:rgba(255,255,255,.04);color:var(--text);font:inherit;outline:none;-webkit-appearance:none}
+.ok{color:var(--ok);font-size:12px;margin-top:8px}
+.keywarn{margin-top:18px}
+.err{color:#ff8a96;font-size:12px;margin-top:10px}.hint{color:var(--muted);font-size:12px;margin-top:10px}
+.doc{max-width:720px;margin:0 auto;padding:48px 44px 96px}
+.head{display:flex;justify-content:space-between;align-items:flex-start;gap:16px}
+.head h1{font-size:30px;font-weight:300;letter-spacing:-.025em;margin:0;outline:none;line-height:1.2;border-radius:8px}
+.head h1:focus{box-shadow:0 0 0 2px var(--edge2)}
+.sub{color:var(--muted);font-size:12.5px;margin:8px 0 34px;font-variant-numeric:tabular-nums}
+.actions{display:flex;gap:6px;flex-shrink:0;margin-top:4px}
+.note{background:rgba(255,255,255,.04);border:1px solid var(--edge);border-radius:14px;padding:14px 16px;margin-bottom:28px;color:var(--dim)}
+.note button{margin-top:10px}
+.body{color:#cfd2de}.body h1{display:none}
+.body h2{font-size:11px;font-weight:600;color:var(--muted);letter-spacing:.08em;text-transform:uppercase;margin:34px 0 10px}
+.body ul{padding-left:0;margin:0;list-style:none}.body li{margin:7px 0;padding-left:18px;position:relative}
+.body li:before{content:"";position:absolute;left:3px;top:.7em;width:5px;height:5px;border-radius:50%;background:linear-gradient(135deg,var(--blue),var(--violet))}
+.body p{margin:6px 0}.body strong{color:var(--text)}
+.body li.task{padding-left:28px}
+.body li.task:before{left:0;top:3px;width:16px;height:16px;border-radius:6px;background:transparent;box-shadow:inset 0 0 0 1.5px rgba(140,150,255,.45)}
+.body li.done:before{background:linear-gradient(135deg,var(--blue),var(--violet));box-shadow:none}
+.body h2:last-of-type~p{color:var(--dim);font-size:13px;line-height:1.8}
+::-webkit-scrollbar{width:10px}::-webkit-scrollbar-thumb{background:rgba(255,255,255,.08);border-radius:9px;border:3px solid transparent;background-clip:padding-box}
+</style></head><body><div class="app">
+<aside class="panel">
+  <div class="brand"><span class="logo"></span>Meet</div>
+  <div id="newb"></div>
+  <div class="search"><input id="q" placeholder="Search transcripts"></div>
+  <div class="list" id="list"></div>
+  <div class="gear" onclick="openSettings()"><span>⚙︎</span> Settings</div>
+</aside>
+<main class="panel" id="main"></main>
+</div><script>
+let keyOk=true, sel=null, st={}, cal={connected:false,events:[]}, user={name:""}, lastList="", lastDoc="", homeSig="", showCalForm=false;
+const $=id=>document.getElementById(id);
+const esc=s=>(s||"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const clock=s=>{s=Math.max(0,Math.floor(s));const h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;return(h?h+":"+String(m).padStart(2,"0"):m)+":"+String(x).padStart(2,"0")};
+const hm=iso=>iso?iso.slice(11,16):"";
+const when=iso=>iso?new Date(iso).toLocaleString("lt-LT",{month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit"}):"";
+const api=()=>window.pywebview.api;
+const greet=()=>{const h=new Date().getHours();return h<5?"Good night":h<12?"Good morning":h<18?"Good afternoon":"Good evening"};
+
+function renderSide(){
+  const sig=st.recording?"rec":"idle";
+  const el=$("newb");
+  if(el.dataset.sig!==sig){el.dataset.sig=sig;
+    el.innerHTML=st.recording?`<div class="newbtn livebtn" onclick="goHome()"><span class="sd s-recording"></span><span style="flex:1">Recording</span><span id="st" style="font-variant-numeric:tabular-nums"></span></div>`
+      :`<div class="newbtn" onclick="goHome()">＋&nbsp; New meeting</div>`}
+  if(st.recording&&$("st"))$("st").textContent=clock(Date.now()/1000-st.started);
+}
+function group(iso){const d=new Date(iso),n=new Date();const day=x=>new Date(x.getFullYear(),x.getMonth(),x.getDate());const diff=(day(n)-day(d))/864e5;
+  return diff<1?"Today":diff<2?"Yesterday":diff<7?"This week":diff<31?"This month":"Earlier"}
+async function loadList(){
+  const items=await api().list($("q").value);const sig=JSON.stringify(items)+sel;if(sig===lastList)return;lastList=sig;
+  let g="",h="";for(const m of items){const gg=group(m.started);if(gg!==g){g=gg;h+=`<div class="grp">${g}</div>`}
+    h+=`<div class="item ${m.id===sel?"sel":""}" onclick="pick('${m.id}')" title="${esc(m.snippet)}">${m.status!=="done"?`<span class="sd s-${m.status}"></span>`:""}<span class="t">${esc(m.name)}</span><span class="d">${hm(m.started)}</span></div>`}
+  $("list").innerHTML=h||`<div class="grp">No meetings yet</div>`;
+}
+function pick(id){view="home";document.querySelector(".gear").classList.remove("on");sel=id;lastList="";lastDoc="";homeSig="";loadList();loadDoc()}
+function goHome(){sel=null;view="home";document.querySelector(".gear").classList.remove("on");lastList="";homeSig="";loadList();renderHome()}
+let view="home",setData=null;
+async function openSettings(){view="settings";sel=null;lastList="";loadList();document.querySelector(".gear").classList.add("on");
+  setData=await api().settings();const d=setData;
+  const opt=(v,list)=>{const l=[...new Set([v,...list])].filter(Boolean);return l.map(x=>`<option ${x===v?"selected":""}>${esc(x)}</option>`).join("")};
+  const micOpt=(v,list)=>`<option value="default" ${v==="default"?"selected":""}>Auto (follows your Mac's input)</option>`+[...new Set([v,...list])].filter(x=>x&&x!=="default").map(x=>`<option ${x===v?"selected":""}>${esc(x)}</option>`).join("");
+  $("main").innerHTML=`<div class="set"><h1>Settings</h1>
+    <div class="field"><label>Gemini API key</label><div class="row"><input id="s_key" type="password" placeholder="${d.key_set?"Saved in Keychain · ends with "+esc(d.key_hint):"Paste your key"}" autocomplete="off"><button onclick="testKey()">Test</button></div>
+      <div class="help">Get one at <a href="#" onclick="api().open_key_page();return false">aistudio.google.com/apikey</a>. Stored in the macOS Keychain, not in a file. Leave empty to keep the saved key.</div><div id="s_keymsg"></div></div>
+    <div class="field"><label>Model</label><input id="s_model" value="${esc(d.model)}" list="models"><datalist id="models"><option>gemini-2.5-pro</option><option>gemini-2.5-flash</option></datalist>
+      <div class="help">Pro: more accurate Lithuanian, slower, costs more. Flash: faster, cheaper.</div></div>
+    <div class="field"><label>Your microphone</label><select id="s_mic">${micOpt(d.mic,d.devices.filter(x=>!/blackhole|aggregate/i.test(x)))}</select></div>
+    <div class="field"><label>Call audio</label><select id="s_sys"><option value="system" ${d.sys==="system"?"selected":""}>Auto (system audio, no BlackHole needed)</option>${[...new Set([d.sys,...d.devices])].filter(x=>x&&x!=="system").map(x=>`<option ${x===d.sys?"selected":""}>${esc(x)}</option>`).join("")}</select>
+      <div class="help">${d.sys==="system"?`Status: ${esc(d.tap)}. Records everything your Mac plays (call, videos, notifications). Falls back to BlackHole if unavailable.`:"BlackHole mode: call apps must output to your Multi-Output Device."}</div></div>
+    <div class="field"><label>Your name in transcripts</label><input id="s_me" value="${esc(d.me)}" placeholder="e.g. Paulius"></div>
+    <div class="field"><label>Notes folder</label><input id="s_folder" value="${esc(d.folder)}"></div>
+    <div class="field"><label>Google Calendar ${d.calendar?"· connected":""}</label><input id="s_ics" type="password" placeholder="${d.calendar?"Connected · paste a new link to replace":"Secret address in iCal format (…/basic.ics)"}">
+      <div class="help">Google Calendar → Settings → your calendar → Integrate calendar → Secret address in iCal format.</div></div>
+    <button class="go" style="padding:10px 22px" onclick="saveSettings(this)">Save</button><div id="s_msg"></div></div>`;
+}
+async function testKey(){const m=$("s_keymsg");m.className="hint";m.textContent="Testing…";const r=await api().test_key($("s_key").value);m.className=r.ok?"ok":"err";m.textContent=r.ok?r.msg:r.error}
+async function saveSettings(b){b.disabled=true;const r=await api().save_settings({key:$("s_key").value,model:$("s_model").value,mic:$("s_mic").value,sys:$("s_sys").value,me:$("s_me").value,folder:$("s_folder").value,ics:$("s_ics").value});
+  b.disabled=false;const m=$("s_msg");m.className=r.ok?"ok":"err";m.textContent=r.ok?"Saved.":r.error;
+  if(r.ok){keyOk=(await api().settings()).key_set;homeSig="";user=await api().user();cal=await api().calendar();keyOk=(await api().settings()).key_set;lastList="";$("s_key").value="";$("s_ics").value="";openSettings();setTimeout(()=>{const x=$("s_msg");if(x){x.className="ok";x.textContent="Saved."}},50)}}
+
+function renderHome(){
+  if(sel||view==="settings")return;
+  const evs=cal.events||[];
+  const sig=JSON.stringify([st.recording,st.id,cal,showCalForm,user,keyOk]);
+  if(sig===homeSig){if(st.recording&&$("t"))$("t").textContent=clock(Date.now()/1000-st.started);return}
+  homeSig=sig;
+  if(st.recording){
+    $("main").innerHTML=`<div class="home"><div class="orb rec"></div><div class="hello2" style="margin:0">Recording</div>
+      <div class="timer" id="t">${clock(Date.now()/1000-st.started)}</div><div class="hello" style="font-size:20px;margin-bottom:28px"><b>${esc(st.name)}</b></div>
+      <button class="stopb" onclick="stopRec()">Stop &amp; make notes</button><div class="hint">You can close this window — the pill on screen keeps showing the recording.</div></div>`;
+    return}
+  const nowIso=new Date(Date.now()+6e4-new Date().getTimezoneOffset()*6e4).toISOString().slice(0,16);
+  const chips=evs.map(e=>{const now=e.start<=nowIso&&!e.recorded;
+    return `<button class="chip ${e.recorded?"done":""} ${now?"now":""}" ${e.recorded?"disabled":""} onclick="recEvent('${esc(e.uid)}')"><span class="ic"></span><b>${hm(e.start)}</b>${esc(e.title)}</button>`}).join("");
+  const calPart=cal.connected?(cal.error?`<div class="err">${esc(cal.error)} <a href="#" style="color:inherit" onclick="showCalForm=true;homeSig='';renderHome()">Fix link</a></div>`:(evs.length?`<div class="chips">${chips}</div>`:`<div class="hint">No more meetings in your calendar today.</div>`))
+    :`<div class="chips"><button class="chip" onclick="showCalForm=true;homeSig='';renderHome()"><span class="ic"></span>Connect Google Calendar</button></div>`;
+  const form=showCalForm?`<div class="cal">Google Calendar → <b>Settings</b> → pick your calendar → <b>Integrate calendar</b> → copy <b>Secret address in iCal format</b>.
+      <div class="row"><input id="ics" placeholder="https://calendar.google.com/calendar/ical/…/basic.ics"><button class="go" onclick="saveCal()">Connect</button></div>
+      <div class="err" id="calerr"></div><div class="hint">Stays on this Mac only. ${cal.connected?`<a href="#" style="color:inherit" onclick="saveCal(true)">Disconnect</a>`:""}</div></div>`:"";
+  $("main").innerHTML=`<div class="home"><div class="orb"></div>
+    <div class="hello">${greet()}${user.name?`, <b>${esc(user.name)}</b>`:""}</div><div class="hello2">What are we recording?</div>
+    <div class="compose"><input id="name" placeholder="Meeting name" onkeydown="if(event.key==='Enter')startRec()"><button class="go" id="go" onclick="startRec()">Record</button></div>
+    <div class="err" id="err"></div>${keyOk?"":`<div class="chips keywarn"><button class="chip now" onclick="openSettings()"><span class="ic"></span>Add your Gemini API key to make notes</button></div>`}${calPart}${form}</div>`;
+}
+async function startRec(){const b=$("go");b.disabled=true;b.textContent="Starting…";const r=await api().start($("name").value);
+  if(!r.ok){b.disabled=false;b.textContent="Record";$("err").textContent=r.error;return}homeSig="";await tick()}
+async function recEvent(uid){const r=await api().start_event(uid);if(!r.ok){$("err").textContent=r.error;return}goHome();await tick()}
+async function stopRec(){const id=st.id;await api().stop();await tick();if(id)pick(id)}
+async function saveCal(off){const r=await api().set_calendar(off?"":$("ics").value);if(!r.ok&&!off){$("calerr").textContent=r.error;return}
+  showCalForm=false;cal=await api().calendar();homeSig="";renderHome()}
+
+async function loadDoc(){
+  if(!sel||document.activeElement===$("h"))return;
+  const m=await api().get(sel);if(!m)return;const sig=JSON.stringify(m);if(sig===lastDoc)return;lastDoc=sig;
+  let note="";
+  if(m.status==="recording")note=`<div class="note">Recording… notes appear here after you stop.</div>`;
+  else if(m.status==="transcribing")note=`<div class="note">Making notes… about a minute per 10 minutes of audio.</div>`;
+  else if(m.status==="failed"||m.status==="stopped")note=`<div class="note"><div class="err" style="margin:0">${esc(m.error||"Not transcribed yet.")}</div>${m.has_audio?`<button class="go" onclick="retry()">Transcribe</button>`:""}</div>`;
+  $("main").innerHTML=`<div class="doc"><div class="head"><h1 id="h" contenteditable="true" spellcheck="false" title="Click to rename" onkeydown="if(event.key==='Enter'){event.preventDefault();this.blur()}" onblur="rename(this)">${esc(m.name)}</h1>
+    <div class="actions">${m.html?`<button onclick="copyNotes(this)">Copy</button>`:""}<button onclick="api().reveal(sel)">Finder</button></div></div>
+    <div class="sub">${when(m.started)}${m.duration?" · "+clock(m.duration):""}${m.model?" · "+esc(m.model):""}</div>${note}<div class="body">${m.html||""}</div></div>`;
+}
+async function retry(){await api().retry(sel);lastDoc="";await tick()}
+async function rename(el){const n=el.textContent.trim();if(n){await api().rename(sel,n);lastDoc="";lastList="";tick()}}
+async function copyNotes(b){await api().copy(sel);b.textContent="Copied";setTimeout(()=>b.textContent="Copy",1500)}
+
+async function tick(){st=await api().status();renderSide();await loadList();if(sel)await loadDoc();else renderHome()}
+let qTimer,n=0;
+window.addEventListener("pywebviewready",async()=>{
+  user=await api().user();cal=await api().calendar();keyOk=(await api().settings()).key_set;
+  $("q").addEventListener("input",()=>{clearTimeout(qTimer);qTimer=setTimeout(()=>{lastList="";loadList()},200)});
+  tick();setInterval(async()=>{if(++n%30===0)cal=await api().calendar();tick()},1000);
+});
+</script></body></html>"""
+
+PILL_HTML = r"""<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+html,body{margin:0;height:100%;background:transparent;overflow:hidden;font:13px -apple-system,BlinkMacSystemFont,sans-serif;-webkit-user-select:none;cursor:default;color:#eceef5}
+.p{position:absolute;inset:4px;border-radius:999px;background:rgba(8,9,16,.9);border:1px solid rgba(140,150,255,.28);box-shadow:0 6px 24px rgba(0,0,0,.4),0 0 24px rgba(91,108,255,.25);
+display:flex;align-items:center;gap:9px;padding:0 6px 0 14px;backdrop-filter:blur(20px)}
+.dot{width:9px;height:9px;border-radius:50%;background:#ff4d5e;box-shadow:0 0 10px #ff4d5e;flex-shrink:0;animation:pulse 1.4s ease-in-out infinite}
+.dot.busy{background:#f5b043;box-shadow:0 0 10px #f5b043}.dot.cal{background:#5b6cff;box-shadow:0 0 10px #5b6cff}
+@keyframes pulse{50%{opacity:.3}}
+.txt{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#a7abbd}.txt b{color:#eceef5;font-weight:600;font-variant-numeric:tabular-nums}
+button{font:inherit;font-weight:600;border:0;border-radius:999px;padding:5px 12px;cursor:default;color:#fff;background:linear-gradient(135deg,#5b6cff,#8a5cff)}
+button.stop{background:rgba(255,77,94,.18);color:#ff8a96;border:1px solid rgba(255,77,94,.4)}
+button.x{background:transparent;color:#6c7086;padding:5px 7px}
+</style></head><body><div class="p pywebview-drag-region">
+<span class="dot" id="d"></span><span class="txt pywebview-drag-region" id="x">…</span><span id="btns"></span></div><script>
+const clock=s=>{s=Math.max(0,Math.floor(s));const h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;return(h?h+":"+String(m).padStart(2,"0"):m)+":"+String(x).padStart(2,"0")};
+const esc=s=>(s||"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+let sig="";const A=()=>window.pywebview.api;
+async function tick(){
+  const s=await A().status(),d=document.getElementById("d"),x=document.getElementById("x"),b=document.getElementById("btns");
+  let mode,html;
+  if(s.recording){mode="rec";d.className="dot";x.innerHTML=`<b>REC ${clock(Date.now()/1000-s.started)}</b> · ${esc(s.name)}`;html=`<button class="stop" onclick="A().stop()">Stop</button>`}
+  else if(s.now_event){mode="cal"+s.now_event.uid;d.className="dot cal";x.innerHTML=`<b>${esc(s.now_event.title)}</b> is starting`;
+    html=`<button onclick="A().start_event('${esc(s.now_event.uid)}')">Record</button><button class="x" onclick="A().dismiss_event('${esc(s.now_event.uid)}')">✕</button>`}
+  else{mode="busy"+s.transcribing.length;d.className="dot busy";x.innerHTML=`Making notes${s.transcribing.length>1?" ("+s.transcribing.length+")":""}…`;html=`<button onclick="A().show_main()">Open</button>`}
+  if(mode!==sig){sig=mode;b.innerHTML=html}
+}
+window.addEventListener("pywebviewready",()=>{tick();setInterval(tick,1000)});
+</script></body></html>"""
+
+
+def menubar(rec, api):
+    """Red '● 12:34' in the macOS menu bar + 'REC' Dock badge while recording."""
+    try:
+        from AppKit import (NSApp, NSStatusBar, NSVariableStatusItemLength, NSMenu, NSMenuItem, NSColor,
+                            NSFont, NSForegroundColorAttributeName, NSFontAttributeName)
+        from Foundation import NSObject, NSAttributedString
+        from PyObjCTools import AppHelper
+    except Exception as e:
+        print(f"Menu bar badge off: {e}")
+        return
+
+    class MeetMenuTarget(NSObject):
+        def openMain_(self, sender):
+            api.show_main()
+
+        def stopRec_(self, sender):
+            threading.Thread(target=rec.stop, daemon=True).start()
+
+    ui = {}
+
+    def setup():
+        item = NSStatusBar.systemStatusBar().statusItemWithLength_(NSVariableStatusItemLength)
+        target = MeetMenuTarget.alloc().init()
+        menu = NSMenu.alloc().init()
+        for title, sel in (("Open Meet", "openMain:"), ("Stop recording", "stopRec:")):
+            mi = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(title, sel, "")
+            mi.setTarget_(target)
+            menu.addItem_(mi)
+        item.setMenu_(menu)
+        item.setVisible_(False)
+        ui.update(item=item, target=target, stop=menu.itemAtIndex_(1))
+
+    def apply(text, red, recording):
+        item = ui.get("item")
+        if not item:
+            return
+        if text is None:
+            item.setVisible_(False)
+        else:
+            color = NSColor.systemRedColor() if red else NSColor.secondaryLabelColor()
+            font = NSFont.monospacedDigitSystemFontOfSize_weight_(13, 0.2)
+            item.button().setAttributedTitle_(NSAttributedString.alloc().initWithString_attributes_(
+                text, {NSForegroundColorAttributeName: color, NSFontAttributeName: font}))
+            ui["stop"].setHidden_(not recording)
+            item.setVisible_(True)
+        NSApp.dockTile().setBadgeLabel_("REC" if recording else None)
+
+    def clock(sec):
+        sec = int(max(0, sec))
+        h, m, x = sec // 3600, sec % 3600 // 60, sec % 60
+        return f"{h}:{m:02d}:{x:02d}" if h else f"{m}:{x:02d}"
+
+    AppHelper.callAfter(setup)
+    last = object()
+    while True:
+        s = rec.state()
+        if s["recording"]:
+            args = (f"● {clock(time.time() - s['started'])}", True, True)
+        elif s["transcribing"]:
+            args = ("◌ Notes…", False, False)
+        else:
+            args = (None, False, False)
+        if args != last:
+            last = args
+            AppHelper.callAfter(apply, *args)
+        time.sleep(1)
+
+
+def run_app():
+    import webview
+    apply_settings()
+    ensure_dirs()
+    migrate_legacy()
+    recover_orphans()
+    rec = Recorder()
+    cal = Calendar()
+    if SYS == "system":
+        threading.Thread(target=build_tap, daemon=True).start()
+    api = Api(rec, cal)
+
+    main = webview.create_window("Meet", html=MAIN_HTML, js_api=api, width=1120, height=740,
+                                 min_size=(780, 520), background_color="#05060a")
+    x, y = 900, 40
+    try:
+        x = webview.screens[0].width - 380
+    except Exception:
+        pass
+    pill = webview.create_window("Meet recording", html=PILL_HTML, js_api=api, width=360, height=54,
+                                 x=x, y=y, frameless=True, on_top=True, easy_drag=True,
+                                 transparent=True, hidden=True, resizable=False)
+    api._main = main
+    shown = {"v": False}
+
+    def sync_pill():
+        s = rec.state()
+        want = s["recording"] or bool(s["transcribing"]) or cal.now_event() is not None
+        if want != shown["v"]:
+            shown["v"] = want
+            (pill.show if want else pill.hide)()
+
+    rec.on_change = sync_pill
+    threading.Thread(target=cal.loop, args=(sync_pill,), daemon=True).start()
+
+    def on_closed():
+        if rec.state()["recording"]:
+            rec.stop(transcribe_after=False)  # keep the audio; transcribe it next time
+        try:
+            pill.destroy()
+        except Exception:
+            pass
+
+    main.events.closed += on_closed
+    webview.start(menubar, (rec, api))
+
+
+def run_cli(path):
+    apply_settings()
+    audio = Path(path).expanduser()
+    print(f"Transcribing {audio.name} with {MODEL}...")
+    md = audio.with_suffix(".md")
+    md.write_text(transcribe(audio), encoding="utf-8")
+    print(f"Notes: {md}")
+    subprocess.run(["open", str(md)])
+
+
+def run_setup():
+    """Used by the installer: load dependencies and build the audio helper ahead of time."""
+    apply_settings()
+    import webview, markdown, httpx, icalendar  # noqa: F401  (forces uv to install everything now)
+    print("Call audio:", build_tap()["status"])
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--setup"]:
+        run_setup()
+    elif len(sys.argv) > 1:
+        run_cli(sys.argv[1])
+    else:
+        run_app()

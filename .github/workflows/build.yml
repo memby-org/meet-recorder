@@ -1,0 +1,62 @@
+name: Build Meet.app
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15   # Apple Silicon
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache ffmpeg
+        id: ffmpeg
+        uses: actions/cache@v4
+        with:
+          path: build/ffmpeg
+          key: ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-ffmpeg.sh') }}
+
+      - name: Build ffmpeg (first run only, ~5 min)
+        if: steps.ffmpeg.outputs.cache-hit != 'true'
+        run: scripts/build-ffmpeg.sh
+
+      - name: Test ffmpeg
+        run: scripts/smoke-test.sh
+
+      - name: Build call-audio helper
+        run: |
+          python3 scripts/extract-helper.py
+          swiftc -O -o build/meet-audiotap build/main.swift \
+            -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker build/Info.plist
+
+      - name: Install Python packages
+        run: pip install -r requirements.txt pyinstaller
+
+      - name: Build Meet.app
+        run: pyinstaller --noconfirm meet.spec
+
+      - name: Sign (ad-hoc) and zip
+        run: |
+          codesign --force --deep -s - dist/Meet.app
+          codesign --verify --deep --strict dist/Meet.app
+          ditto -c -k --keepParent dist/Meet.app Meet.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Meet
+          path: Meet.zip
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" Meet.zip --title "Meet $GITHUB_REF_NAME" --notes "Download Meet.zip below."

@@ -1,0 +1,7 @@
+google-genai
+pywebview
+markdown
+httpx
+icalendar
+recurring-ical-events
+pyobjc-framework-Cocoa
