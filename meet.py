@@ -1276,7 +1276,9 @@ async function renderUpd(){const u=await api().update_status();const sig=JSON.st
   else if(u.state==="failed")el.innerHTML=`<div class="updb" onclick="installUpdate()">↑ Retry update</div><div class="upderr">${esc(u.error)}</div>`;
   else el.innerHTML=""}
 async function installUpdate(){const r=await api().install_update();if(!r.ok){alertBox(r.error);return}updState="";renderUpd()}
-async function checkUpdate(){await api().check_update();updState="";await renderUpd();if(view==="settings")openSettings()}
+async function checkUpdate(){const b=event&&event.target;if(b){b.disabled=true;b.textContent="Checking…"}
+  await api().check_update();updState="";await renderUpd();if(view==="settings"){await openSettings();const t=new Date().toLocaleTimeString("lt-LT",{hour:"2-digit",minute:"2-digit"});
+  const sp=document.querySelector(".set .conn .ct span");if(sp)sp.textContent+=` · checked ${t}`}}
 function alertBox(msg){const el=$("upd");el.insertAdjacentHTML("beforeend",`<div class="upderr">${esc(msg)}</div>`)}
 async function loadModels(){const list=await api().models();const dl=$("models"),h=$("s_models");if(!dl)return;
   dl.innerHTML=list.map(x=>`<option value="${esc(x)}">`).join("");
