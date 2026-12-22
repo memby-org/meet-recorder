@@ -804,7 +804,8 @@ class Api:
         if not key:
             return {"ok": False, "error": "No key entered."}
         try:
-            genai.Client(api_key=key).models.get(model=MODEL)
+            client = genai.Client(api_key=key)  # keep a reference: a discarded client closes its connection
+            client.models.get(model=MODEL)
             return {"ok": True, "msg": f"Key works with {MODEL}."}
         except Exception as e:
             return {"ok": False, "error": str(e)[:300]}
