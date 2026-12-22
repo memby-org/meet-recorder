@@ -14,7 +14,23 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  ui-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install test tools
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg >/dev/null
+          pip install -q google-genai markdown httpx icalendar recurring-ical-events playwright
+          python -m playwright install --with-deps chromium >/dev/null
+      - name: Click through the app (record, notes, player, copy, settings, delete, pill)
+        run: python tests/ui_test.py
+
   build:
+    needs: ui-tests     # no release unless the UI tests pass
     runs-on: macos-15   # Apple Silicon
     steps:
       - uses: actions/checkout@v4

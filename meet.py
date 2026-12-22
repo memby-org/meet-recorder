@@ -523,6 +523,11 @@ def start_tap(fifo, log):
     return p, m.group(1), m.group(2)
 
 
+def mic_input():
+    """ffmpeg input arguments for the microphone (replaced by a test tone in automated tests)."""
+    return ["-thread_queue_size", "4096", "-f", "avfoundation", "-i", f":{MIC}"]
+
+
 def stop_ff(procs, tap=None, drain=()):
     """Finish recordings cleanly.
     procs: ffmpeg reading a device -> told to finish with 'q'.
@@ -664,7 +669,7 @@ class Recorder:
                     [FFMPEG, "-hide_banner", "-loglevel", "error", "-y", *inp,
                      "-ac", "1", "-ar", "48000", "-c:a", "aac", "-b:a", "96k", str(out)],
                     stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=log)
-            mic_p = ff(["-thread_queue_size", "4096", "-f", "avfoundation", "-i", f":{MIC}"], mic_f)
+            mic_p = ff(mic_input(), mic_f)
             sys_p = ff(sys_in, sys_f)
         time.sleep(1.5)
         if mic_p.poll() is not None:
@@ -1496,12 +1501,12 @@ function makePlayer(url,mid){
   const upd=()=>{d.querySelector("#fill").style.width=(a.duration?100*a.currentTime/a.duration:0)+"%";d.querySelector("#pt").textContent=fmt(a.currentTime)+" / "+fmt(a.duration)};
   a.addEventListener("timeupdate",upd);a.addEventListener("loadedmetadata",upd);
   a.addEventListener("play",()=>d.querySelector("#pp").textContent="❚❚");a.addEventListener("pause",()=>d.querySelector("#pp").textContent="▶");
-  d.querySelector("#pp").onclick=()=>a.paused?a.play():a.pause();
+  d.querySelector("#pp").onclick=()=>a.paused?a.play().catch(()=>{}):a.pause();
   d.querySelector("#bar").onclick=e=>{const r=e.currentTarget.getBoundingClientRect();if(a.duration)a.currentTime=a.duration*(e.clientX-r.left)/r.width};
   const speeds=[1,1.25,1.5,2];d.querySelector("#sp").onclick=e=>{a.playbackRate=speeds[(speeds.indexOf(a.playbackRate)+1)%speeds.length];e.target.textContent=a.playbackRate+"×"};
   return d}
-document.addEventListener("click",e=>{const t=e.target.closest(".ts");const a=$("au");if(t&&a){a.currentTime=+t.dataset.t;a.play()}});
-document.addEventListener("keydown",e=>{const a=$("au");if(e.code==="Space"&&a&&!["INPUT","TEXTAREA"].includes(document.activeElement.tagName)&&!document.activeElement.isContentEditable){e.preventDefault();a.paused?a.play():a.pause()}});
+document.addEventListener("click",e=>{const t=e.target.closest(".ts");const a=$("au");if(t&&a){a.currentTime=+t.dataset.t;a.play().catch(()=>{})}});
+document.addEventListener("keydown",e=>{const a=$("au");if(e.code==="Space"&&a&&!["INPUT","TEXTAREA"].includes(document.activeElement.tagName)&&!document.activeElement.isContentEditable){e.preventDefault();a.paused?a.play().catch(()=>{}):a.pause()}});
 function askDelete(audio,notes){$("delbox").innerHTML=`<div class="note delask"><b>Delete this meeting?</b><span>Files go to the Trash, so you can still restore them from there.</span>
   <div class="row">${notes&&audio?`<button onclick="doDelete('audio')">Only the recording</button>`:""}<button class="danger" onclick="doDelete('all')">${audio&&notes?"Recording and notes":"Delete"}</button><button onclick="$('delbox').innerHTML=''">Cancel</button></div></div>`}
 async function doDelete(what){const r=await api().delete(sel,what);if(!r.ok){$("delbox").innerHTML=`<div class="note"><div class="err" style="margin:0">${esc(r.error)}</div></div>`;return}
