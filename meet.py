@@ -27,6 +27,8 @@ def bundled(name):
 
 
 FFMPEG = bundled("bin/ffmpeg") or "ffmpeg"
+APP_VERSION = "dev"  # set by the build (GitHub Actions)
+REPO = "memby-org/meet-recorder"
 CONFIG = Path("~/.config/meet/config.json").expanduser()
 KEYCHAIN_SERVICE = "meet-gemini-api-key"
 DEFAULTS = {"mic": "default", "sys": "system", "model": "gemini-2.5-pro",
@@ -703,6 +705,99 @@ class Calendar:
             return next((e for e in self.events if e["uid"] == uid), None)
 
 
+# ---------- self-update (Meet.app only) ----------
+
+def vtuple(v):
+    try:
+        return tuple(int(x) for x in str(v).lstrip("v").split("."))
+    except Exception:
+        return ()
+
+
+def app_bundle():
+    if not getattr(sys, "frozen", False):
+        return None
+    for parent in Path(sys.executable).resolve().parents:
+        if parent.suffix == ".app":
+            return parent
+    return None
+
+
+class Updater:
+    def __init__(self):
+        self.state, self.latest, self.url, self.error = "idle", None, None, None
+
+    def check(self):
+        if not app_bundle() or APP_VERSION == "dev":
+            self.state = "dev"
+            return
+        try:
+            import httpx
+            r = httpx.get(f"https://api.github.com/repos/{REPO}/releases/latest", timeout=15,
+                          headers={"Accept": "application/vnd.github+json"})
+            if r.status_code == 404:  # repo private or no releases yet
+                self.state = "unavailable"
+                return
+            r.raise_for_status()
+            j = r.json()
+            asset = next((a for a in j.get("assets", []) if a.get("name") == "Meet.zip"), None)
+            self.latest = str(j.get("tag_name", "")).lstrip("v")
+            self.url = asset["browser_download_url"] if asset else None
+            self.state = "available" if self.url and vtuple(self.latest) > vtuple(APP_VERSION) else "current"
+        except Exception:
+            self.state = "unavailable"
+
+    def loop(self):
+        while True:
+            if self.state not in ("downloading", "restarting"):
+                self.check()
+            time.sleep(6 * 3600)
+
+    def install(self, quit_app):
+        """Download, verify, swap Meet.app in place, relaunch."""
+        import httpx, plistlib, shlex, tempfile
+        prefix = f"https://github.com/{REPO}/releases/download/"
+        try:
+            if not (self.url or "").startswith(prefix):
+                raise RuntimeError("Unexpected download address.")
+            cur = app_bundle()
+            if not cur or not os.access(cur.parent, os.W_OK):
+                raise RuntimeError(f"Can't write to {cur.parent if cur else 'the app folder'}. Download the new version by hand.")
+            self.state, self.error = "downloading", None
+            tmp = Path(tempfile.mkdtemp(prefix="meet-update-"))
+            zpath = tmp / "Meet.zip"
+            with httpx.stream("GET", self.url, follow_redirects=True, timeout=180) as r:
+                r.raise_for_status()
+                with open(zpath, "wb") as f:
+                    for chunk in r.iter_bytes():
+                        f.write(chunk)
+            subprocess.run(["ditto", "-x", "-k", str(zpath), str(tmp / "x")], check=True, capture_output=True)
+            new = tmp / "x" / "Meet.app"
+            info = plistlib.loads((new / "Contents" / "Info.plist").read_bytes())
+            if info.get("CFBundleIdentifier") != "org.memby.meet":
+                raise RuntimeError("Downloaded file is not Meet.")
+            v = subprocess.run(["codesign", "--verify", "--deep", "--strict", str(new)], capture_output=True)
+            if v.returncode != 0:
+                raise RuntimeError("Downloaded app failed the signature check.")
+            q = shlex.quote
+            old = Path(str(cur) + ".old")
+            script = tmp / "swap.sh"
+            script.write_text(f"""#!/bin/bash
+while kill -0 {os.getpid()} 2>/dev/null; do sleep 0.3; done
+rm -rf {q(str(old))}
+if mv {q(str(cur))} {q(str(old))} && mv {q(str(new))} {q(str(cur))}; then rm -rf {q(str(old))}
+else [ -d {q(str(old))} ] && [ ! -d {q(str(cur))} ] && mv {q(str(old))} {q(str(cur))}; fi
+open {q(str(cur))}
+rm -rf {q(str(tmp))}
+""")
+            subprocess.Popen(["/bin/bash", str(script)], start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.state = "restarting"
+            quit_app()
+        except Exception as e:
+            self.state, self.error = "failed", str(e)[:200]
+
+
 def safe_id(mid):
     mid = str(mid or "")
     if not re.fullmatch(r"[\w .()-]{1,120}", mid) or mid.startswith("."):
@@ -717,6 +812,8 @@ class Api:
         self._rec = rec
         self._cal = cal
         self._main = None
+        self._upd = Updater()
+        self._quit = lambda: None
 
     def status(self):
         ev = self._cal.now_event()
@@ -821,6 +918,23 @@ class Api:
                 return r
         return {"ok": True}
 
+    def update_status(self):
+        u = self._upd
+        return {"current": APP_VERSION, "latest": u.latest, "state": u.state, "error": u.error}
+
+    def check_update(self):
+        self._upd.check()
+        return self.update_status()
+
+    def install_update(self):
+        s = self._rec.state()
+        if s["recording"] or s["transcribing"]:
+            return {"ok": False, "error": "Finish the recording and notes first."}
+        if self._upd.state != "available" and self._upd.state != "failed":
+            return {"ok": False, "error": "No update available."}
+        threading.Thread(target=self._upd.install, args=(self._quit,), daemon=True).start()
+        return {"ok": True}
+
     def open_key_page(self):
         subprocess.run(["open", "https://aistudio.google.com/apikey"])
 
@@ -909,6 +1023,8 @@ box-shadow:0 0 0 1px rgba(255,255,255,.25) inset,0 10px 60px rgba(255,77,94,.5),
 .chip b{font-weight:600;color:var(--text);font-variant-numeric:tabular-nums}
 .cal{margin-top:18px;width:min(520px,100%);text-align:left;font-size:12.5px;color:var(--dim);background:rgba(255,255,255,.03);border:1px solid var(--edge);border-radius:14px;padding:14px}
 .cal ol{margin:6px 0 10px;padding-left:18px}.cal .row{display:flex;gap:8px;margin-top:8px}
+.updb{margin:0 10px;padding:10px 12px;border-radius:12px;display:flex;gap:8px;align-items:center;font-weight:600;color:#fff;background:linear-gradient(135deg,var(--blue),var(--violet));box-shadow:0 6px 20px rgba(91,108,255,.3)}
+.updb.busy{background:var(--glass2);color:var(--dim);box-shadow:none;font-weight:500}.upderr{margin:4px 14px 0;font-size:11.5px;color:#ff8a96}
 .gear{margin:6px 10px 12px;padding:9px 12px;border-radius:12px;color:var(--dim);display:flex;gap:8px;align-items:center}
 .gear:hover,.gear.on{background:rgba(255,255,255,.05);color:var(--text)}
 .set{max-width:620px;margin:0 auto;padding:48px 44px 96px}.set h1{font-size:30px;font-weight:300;letter-spacing:-.025em;margin:0 0 28px}
@@ -948,6 +1064,7 @@ select{width:100%;padding:9px 12px;border:1px solid var(--edge);border-radius:12
   <div id="newb"></div>
   <div class="search"><input id="q" placeholder="Search transcripts"></div>
   <div class="list" id="list"></div>
+  <div id="upd"></div>
   <div class="gear" onclick="openSettings()"><span>⚙︎</span> Settings</div>
 </aside>
 <main class="panel" id="main"></main>
@@ -986,7 +1103,10 @@ async function openSettings(){view="settings";sel=null;lastList="";loadList();do
   setData=await api().settings();const d=setData;
   const opt=(v,list)=>{const l=[...new Set([v,...list])].filter(Boolean);return l.map(x=>`<option ${x===v?"selected":""}>${esc(x)}</option>`).join("")};
   const micOpt=(v,list)=>`<option value="default" ${v==="default"?"selected":""}>Auto (follows your Mac's input)</option>`+[...new Set([v,...list])].filter(x=>x&&x!=="default").map(x=>`<option ${x===v?"selected":""}>${esc(x)}</option>`).join("");
+  const u=await api().update_status();
   $("main").innerHTML=`<div class="set"><h1>Settings</h1>
+    <div class="field"><label>Version</label><div class="conn ${u.state==="available"?"":""}" style="${u.state==="available"?"":"border-color:var(--edge);background:rgba(255,255,255,.03)"}"><div class="ct"><b>Meet ${esc(u.current)}</b><span>${{available:"Update "+esc(u.latest||"")+" is ready",current:"Up to date",unavailable:"Can't check for updates (repository not public?)",dev:"Running from source",failed:esc(u.error||"Update failed"),downloading:"Downloading update…",restarting:"Restarting…",idle:"Not checked yet"}[u.state]||""}</span></div>
+      ${u.state==="available"?`<button class="go" onclick="installUpdate()">Update now</button>`:`<button onclick="checkUpdate()">Check now</button>`}</div></div>
     <div class="field"><label>Gemini API key</label>
       ${d.key_set?`<div class="conn"><span class="cd"></span><div class="ct"><b>Connected</b><span>Saved in Keychain · ends with ${esc(d.key_hint)}</span></div><button onclick="testKey()">Test</button><button onclick="showRow('s_keyrow')">Replace</button></div>`:""}
       <div class="row ${d.key_set?"replace":""}" id="s_keyrow" ${d.key_set?'style="display:none"':""}><input id="s_key" type="password" placeholder="Paste your Gemini API key" autocomplete="off">${d.key_set?"":`<button onclick="testKey()">Test</button>`}</div>
@@ -1005,6 +1125,15 @@ async function openSettings(){view="settings";sel=null;lastList="";loadList();do
       <div class="help">Google Calendar → Settings → your calendar → Integrate calendar → <b>Secret address in iCal format</b>.</div></div>
     <button class="go" style="padding:10px 22px" onclick="saveSettings(this)">Save</button><div id="s_msg"></div></div>`;
 }
+let updState="";
+async function renderUpd(){const u=await api().update_status();const sig=JSON.stringify(u);if(sig===updState)return;updState=sig;const el=$("upd");
+  if(u.state==="available")el.innerHTML=`<div class="updb" onclick="installUpdate()">↑ Update to ${esc(u.latest)}</div>`;
+  else if(u.state==="downloading"||u.state==="restarting")el.innerHTML=`<div class="updb busy">Updating… Meet will restart</div>`;
+  else if(u.state==="failed")el.innerHTML=`<div class="updb" onclick="installUpdate()">↑ Retry update</div><div class="upderr">${esc(u.error)}</div>`;
+  else el.innerHTML=""}
+async function installUpdate(){const r=await api().install_update();if(!r.ok){alertBox(r.error);return}updState="";renderUpd()}
+async function checkUpdate(){await api().check_update();updState="";await renderUpd();if(view==="settings")openSettings()}
+function alertBox(msg){const el=$("upd");el.insertAdjacentHTML("beforeend",`<div class="upderr">${esc(msg)}</div>`)}
 function showRow(id){const r=$(id);r.style.display="flex";r.querySelector("input").focus()}
 async function disconnectCal(){await api().set_calendar("");cal=await api().calendar();homeSig="";openSettings()}
 async function testKey(){const m=$("s_keymsg");m.className="hint";m.textContent="Testing…";const r=await api().test_key($("s_key").value);m.className=r.ok?"ok":"err";m.textContent=r.ok?r.msg:r.error}
@@ -1063,7 +1192,7 @@ let qTimer,n=0;
 window.addEventListener("pywebviewready",async()=>{
   user=await api().user();cal=await api().calendar();keyOk=(await api().settings()).key_set;
   $("q").addEventListener("input",()=>{clearTimeout(qTimer);qTimer=setTimeout(()=>{lastList="";loadList()},200)});
-  tick();setInterval(async()=>{if(++n%30===0)cal=await api().calendar();tick()},1000);
+  tick();renderUpd();setInterval(async()=>{if(++n%30===0){cal=await api().calendar();renderUpd()}tick()},1000);
 });
 </script></body></html>"""
 
@@ -1197,6 +1326,17 @@ def run_app():
             (pill.show if want else pill.hide)()
 
     rec.on_change = sync_pill
+
+    def quit_app():
+        for w in list(webview.windows):
+            try:
+                w.destroy()
+            except Exception:
+                pass
+        threading.Timer(2.0, lambda: os._exit(0)).start()
+
+    api._quit = quit_app
+    threading.Thread(target=api._upd.loop, daemon=True).start()
     threading.Thread(target=cal.loop, args=(sync_pill,), daemon=True).start()
 
     def on_closed():
@@ -1227,6 +1367,7 @@ def run_setup():
     import webview, markdown, httpx, icalendar, recurring_ical_events  # noqa: F401
     from google import genai  # noqa: F401  (forces uv to install everything now)
     print("Render check:", "ok" if "<li" in render_md("- a") else "failed")
+    print("Meet version:", APP_VERSION)
     print("Call audio:", build_tap()["status"])
 
 

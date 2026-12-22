@@ -3,7 +3,8 @@ name: Build Meet.app
 on:
   workflow_dispatch:
   push:
-    tags: ["v*"]
+    branches: [main]
+    paths-ignore: ["README.md"]
 
 permissions:
   contents: write
@@ -13,6 +14,14 @@ jobs:
     runs-on: macos-15   # Apple Silicon
     steps:
       - uses: actions/checkout@v4
+
+      - name: Set version
+        run: |
+          VER="1.0.${{ github.run_number }}"
+          echo "VER=$VER" >> "$GITHUB_ENV"
+          sed -i '' "s/^APP_VERSION = \"dev\"/APP_VERSION = \"$VER\"/" meet.py
+          sed -i '' "s/\"CFBundleShortVersionString\": \"1.0.0\"/\"CFBundleShortVersionString\": \"$VER\"/" meet.spec
+          grep -q "APP_VERSION = \"$VER\"" meet.py && grep -q "\"$VER\"" meet.spec
 
       - uses: actions/setup-python@v5
         with:
@@ -63,6 +72,7 @@ jobs:
           # runs the packaged code: loads every library and finds the bundled helper
           OUT=$($APP/Contents/MacOS/Meet --setup 2>&1) || true; echo "$OUT"
           echo "$OUT" | grep -q "Call audio: ready" || { echo "app self-check failed"; exit 1; }
+          echo "$OUT" | grep -q "Meet version: $VER" || { echo "version not baked in"; exit 1; }
 
       - name: Sign (ad-hoc) and zip
         run: |
@@ -75,8 +85,8 @@ jobs:
           name: Meet
           path: Meet.zip
 
-      - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Publish release (installed apps update from this)
+        if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" Meet.zip --title "Meet $GITHUB_REF_NAME" --notes "Download Meet.zip below."
+        run: gh release create "v$VER" Meet.zip --target "$GITHUB_SHA" --title "Meet $VER" --notes "Automatic build of ${GITHUB_SHA::7}."
