@@ -877,6 +877,9 @@ class Updater:
             if not (self.url or "").startswith(prefix):
                 raise RuntimeError("Unexpected download address.")
             cur = app_bundle()
+            if cur and "/AppTranslocation/" in str(cur):
+                raise RuntimeError("macOS is running Meet from a temporary copy. Quit Meet, drag it into "
+                                   "Applications in Finder, and open it from there; then update again.")
             if not cur or not os.access(cur.parent, os.W_OK):
                 raise RuntimeError(f"Can't write to {cur.parent if cur else 'the app folder'}. Download the new version by hand.")
             self.state, self.error = "downloading", None
