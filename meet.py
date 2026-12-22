@@ -971,7 +971,7 @@ class Api:
 
 # ---------- UI ----------
 
-MAIN_HTML = r"""<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src 'none'; connect-src 'none'; form-action 'none'; base-uri 'none'"><style>
+MAIN_HTML = r"""<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; img-src data:; font-src 'none'; connect-src 'none'; form-action 'none'; base-uri 'none'"><style>
 :root{--bg:#05060a;--glass:rgba(255,255,255,.035);--glass2:rgba(255,255,255,.06);--edge:rgba(255,255,255,.08);--edge2:rgba(140,150,255,.22);
 --text:#eceef5;--dim:#a7abbd;--muted:#6c7086;--blue:#5b6cff;--violet:#8a5cff;--rec:#ff4d5e;--warn:#f5b043;--ok:#5ee0a0}
 *{box-sizing:border-box}
@@ -1196,7 +1196,7 @@ window.addEventListener("pywebviewready",async()=>{
 });
 </script></body></html>"""
 
-PILL_HTML = r"""<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src 'none'; connect-src 'none'; form-action 'none'; base-uri 'none'"><style>
+PILL_HTML = r"""<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; img-src data:; font-src 'none'; connect-src 'none'; form-action 'none'; base-uri 'none'"><style>
 html,body{margin:0;height:100%;background:transparent;overflow:hidden;font:13px -apple-system,BlinkMacSystemFont,sans-serif;-webkit-user-select:none;cursor:default;color:#eceef5}
 .p{position:absolute;inset:4px;border-radius:999px;background:rgba(8,9,16,.9);border:1px solid rgba(140,150,255,.28);box-shadow:0 6px 24px rgba(0,0,0,.4),0 0 24px rgba(91,108,255,.25);
 display:flex;align-items:center;gap:9px;padding:0 6px 0 14px;backdrop-filter:blur(20px)}
