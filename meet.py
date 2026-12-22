@@ -60,7 +60,13 @@ def apply_settings():
     SYS = cfg.get("sys") or os.environ.get("MEET_SYS") or DEFAULTS["sys"]
     MODEL = cfg.get("model") or os.environ.get("GEMINI_MODEL") or DEFAULTS["model"]
     OUT = Path(cfg.get("folder") or os.environ.get("MEET_DIR") or DEFAULTS["folder"]).expanduser()
-    REC, NOTES, LOGS = OUT / "recordings", OUT / "notes", OUT / ".logs"
+    # reuse existing folders whatever their capitalisation (older versions used Notes/ and Recordings/)
+    def pick(name):
+        for cand in (name, name.capitalize()):
+            if (OUT / cand).is_dir():
+                return OUT / cand
+        return OUT / name
+    REC, NOTES, LOGS = pick("recordings"), pick("notes"), OUT / ".logs"
     ME = cfg.get("me") or first_name() or "the user"
 
 
@@ -203,6 +209,24 @@ def migrate_legacy():
             save_meta({"id": stem, "name": md_title(text) or f"Meeting {t:%m-%d %H:%M}", "started": t.isoformat(timespec="seconds"),
                        "ended": None, "duration": None,
                        "status": "done" if text else "stopped", "error": None})
+
+
+def import_existing():
+    """List meetings made before this app (notes/recordings without an info file)."""
+    stems = {p.stem for p in NOTES.glob("*.md")} | {p.stem for p in REC.glob("*.m4a")}
+    for stem in sorted(stems):
+        if meta_path(stem).exists():
+            continue
+        md, audio = NOTES / f"{stem}.md", REC / f"{stem}.m4a"
+        text = md.read_text(encoding="utf-8", errors="replace") if md.exists() else ""
+        src = md if md.exists() else audio
+        t = parse_stem_time(stem) or datetime.fromtimestamp(src.stat().st_mtime)
+        rest = re.sub(r"^\d{4}-\d{2}-\d{2}_\d{4,6}_?", "", stem).replace("-", " ").replace("_", " ").strip()
+        name = rest or md_title(text) or f"Meeting {t:%m-%d %H:%M}"
+        save_meta({"id": stem, "name": name, "started": t.isoformat(timespec="seconds"),
+                   "ended": None, "duration": None,
+                   "status": "done" if text else "stopped",
+                   "error": None if text else "Recorded before this app; no notes yet. Click Transcribe."})
 
 
 def recover_orphans():
@@ -983,12 +1007,13 @@ background:radial-gradient(1200px 600px at 95% -10%,rgba(72,60,255,.35),transpar
 aside{display:flex;flex-direction:column;-webkit-user-select:none;cursor:default}
 .brand{display:flex;align-items:center;gap:9px;padding:16px 16px 10px;font-weight:600;letter-spacing:.01em}
 .logo{width:22px;height:22px;border-radius:50%;background:conic-gradient(from 200deg,#7cf,#6b5cff,#e07cff,#7cf);box-shadow:0 0 14px rgba(110,100,255,.6)}
-.newbtn{margin:4px 12px 10px;display:flex;align-items:center;gap:8px;padding:9px 12px;border-radius:12px;background:var(--glass2);border:1px solid var(--edge);color:var(--text);font-weight:500}
+.newbtn{flex-shrink:0;height:38px;min-width:38px;display:flex;align-items:center;justify-content:center;gap:6px;padding:0 10px;border-radius:12px;background:var(--glass2);border:1px solid var(--edge);color:var(--text);font-size:20px;font-weight:300;line-height:1}
+.newbtn:not(.livebtn){padding:0}.livebtn{font-size:12.5px;font-weight:600;font-variant-numeric:tabular-nums}
 .newbtn:hover{border-color:var(--edge2)}
 .livebtn{color:var(--rec);border-color:rgba(255,77,94,.35);background:rgba(255,77,94,.08)}
 input{width:100%;padding:9px 12px;border:1px solid var(--edge);border-radius:12px;background:rgba(255,255,255,.04);color:var(--text);font:inherit;outline:none;transition:border-color .15s,box-shadow .15s}
 input::placeholder{color:var(--muted)}input:focus{border-color:var(--edge2);box-shadow:0 0 0 4px rgba(91,108,255,.12)}
-.search{padding:0 12px 6px}
+.search{padding:0 12px 6px;display:flex;gap:8px;align-items:center}.search input{flex:1;min-width:0}
 .list{overflow:auto;flex:1;padding:4px 8px 14px}
 .grp{padding:12px 10px 4px;font-size:11px;color:var(--muted);font-weight:500}
 .item{padding:7px 10px;border-radius:10px;display:flex;align-items:center;gap:8px;color:var(--dim)}
@@ -1061,8 +1086,7 @@ select{width:100%;padding:9px 12px;border:1px solid var(--edge);border-radius:12
 </style></head><body><div class="app">
 <aside class="panel">
   <div class="brand"><span class="logo"></span>Meet</div>
-  <div id="newb"></div>
-  <div class="search"><input id="q" placeholder="Search transcripts"></div>
+  <div class="search"><input id="q" placeholder="Search transcripts"><div id="newb"></div></div>
   <div class="list" id="list"></div>
   <div id="upd"></div>
   <div class="gear" onclick="openSettings()"><span>⚙︎</span> Settings</div>
@@ -1084,8 +1108,8 @@ function renderSide(){
   const sig=st.recording?"rec":"idle";
   const el=$("newb");
   if(el.dataset.sig!==sig){el.dataset.sig=sig;
-    el.innerHTML=st.recording?`<div class="newbtn livebtn" onclick="goHome()"><span class="sd s-recording"></span><span style="flex:1">Recording</span><span id="st" style="font-variant-numeric:tabular-nums"></span></div>`
-      :`<div class="newbtn" onclick="goHome()">＋&nbsp; New meeting</div>`}
+    el.innerHTML=st.recording?`<div class="newbtn livebtn" title="Recording — open" onclick="goHome()"><span class="sd s-recording"></span><span id="st"></span></div>`
+      :`<div class="newbtn" title="Record a meeting" onclick="goHome(true)">+</div>`}
   if(st.recording&&$("st"))$("st").textContent=clock(Date.now()/1000-st.started);
 }
 function group(iso){const d=new Date(iso),n=new Date();const day=x=>new Date(x.getFullYear(),x.getMonth(),x.getDate());const diff=(day(n)-day(d))/864e5;
@@ -1097,7 +1121,7 @@ async function loadList(){
   $("list").innerHTML=h||`<div class="grp">No meetings yet</div>`;
 }
 function pick(id){view="home";document.querySelector(".gear").classList.remove("on");sel=id;lastList="";lastDoc="";homeSig="";loadList();loadDoc()}
-function goHome(){sel=null;view="home";document.querySelector(".gear").classList.remove("on");lastList="";homeSig="";loadList();renderHome()}
+function goHome(focus){setTimeout(()=>{if(focus&&$("name"))$("name").focus()},60);sel=null;view="home";document.querySelector(".gear").classList.remove("on");lastList="";homeSig="";loadList();renderHome()}
 let view="home",setData=null;
 async function openSettings(){view="settings";sel=null;lastList="";loadList();document.querySelector(".gear").classList.add("on");
   setData=await api().settings();const d=setData;
@@ -1298,6 +1322,7 @@ def run_app():
     apply_settings()
     ensure_dirs()
     migrate_legacy()
+    import_existing()
     recover_orphans()
     rec = Recorder()
     cal = Calendar()
