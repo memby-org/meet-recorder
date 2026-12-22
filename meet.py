@@ -1180,7 +1180,9 @@ def run_cli(path):
 def run_setup():
     """Used by the installer: load dependencies and build the audio helper ahead of time."""
     apply_settings()
-    import webview, markdown, httpx, icalendar  # noqa: F401  (forces uv to install everything now)
+    import webview, markdown, httpx, icalendar, recurring_ical_events  # noqa: F401
+    from google import genai  # noqa: F401  (forces uv to install everything now)
+    print("Render check:", "ok" if "<li" in render_md("- a") else "failed")
     print("Call audio:", build_tap()["status"])
 
 

@@ -44,6 +44,17 @@ jobs:
       - name: Build Meet.app
         run: pyinstaller --noconfirm meet.spec
 
+      - name: Check the built app
+        run: |
+          APP=dist/Meet.app
+          test -x "$(find $APP -path '*bin/ffmpeg' | head -1)" || { echo "ffmpeg missing"; exit 1; }
+          test -x "$(find $APP -path '*bin/meet-audiotap' | head -1)" || { echo "audio helper missing"; exit 1; }
+          plutil -extract NSMicrophoneUsageDescription raw $APP/Contents/Info.plist
+          plutil -extract NSAudioCaptureUsageDescription raw $APP/Contents/Info.plist
+          # runs the packaged code: loads every library and finds the bundled helper
+          OUT=$(timeout 120 $APP/Contents/MacOS/Meet --setup 2>&1); echo "$OUT"
+          echo "$OUT" | grep -q "Call audio: ready" || { echo "app self-check failed"; exit 1; }
+
       - name: Sign (ad-hoc) and zip
         run: |
           codesign --force --deep -s - dist/Meet.app
