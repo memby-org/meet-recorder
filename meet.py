@@ -31,7 +31,7 @@ APP_VERSION = "dev"  # set by the build (GitHub Actions)
 REPO = "memby-org/meet-recorder"
 CONFIG = Path("~/.config/meet/config.json").expanduser()
 KEYCHAIN_SERVICE = "meet-gemini-api-key"
-DEFAULTS = {"mic": "default", "sys": "system", "model": "gemini-2.5-pro",
+DEFAULTS = {"mic": "default", "sys": "system", "model": "gemini-3.8-flash",
             "folder": "~/Desktop/MeetingNotes", "me": ""}
 
 
@@ -270,6 +270,10 @@ def render_md(text):
     text = text.replace("&", "&amp;").replace("<", "&lt;")
     html = markdown.markdown(text, extensions=["sane_lists", "nl2br"])
     html = re.sub(r"</?(a|img)\b[^>]*>", "", html, flags=re.I)  # no links or remote images either
+    def ts(m):
+        h, mi, se = (m.group(1), m.group(2), m.group(3)) if m.group(3) else ("0", m.group(1), m.group(2))
+        return f'<span class="ts" data-t="{int(h) * 3600 + int(mi) * 60 + int(se)}">[{m.group(0)[1:-1]}]</span>'
+    html = re.sub(r"\[(\d{1,2}):(\d{2})(?::(\d{2}))?\]", ts, html)
     html = re.sub(r"<li>\s*\[ \]\s*", '<li class="task">', html)
     html = re.sub(r"<li>\s*\[x\]\s*", '<li class="task done">', html, flags=re.I)
     return html
@@ -643,7 +647,11 @@ class Recorder:
             (NOTES / f"{mid}.md").write_text(text, encoding="utf-8")
             update_meta(mid, status="done", error=None, model=MODEL)
         except Exception as e:
-            update_meta(mid, status="failed", error=str(e)[:500])
+            msg = str(e)
+            if "NOT_FOUND" in msg and "model" in msg.lower():
+                msg = (f"The model '{MODEL}' isn't available for this key anymore. "
+                       "Pick another in Settings → Model, then click Transcribe.")
+            update_meta(mid, status="failed", error=msg[:500])
         finally:
             with self.lock:
                 self.transcribing.discard(mid)
@@ -822,6 +830,71 @@ rm -rf {q(str(tmp))}
             self.state, self.error = "failed", str(e)[:200]
 
 
+class AudioServer:
+    """Serves recordings to the app window only: 127.0.0.1, random token, range requests for seeking."""
+
+    def __init__(self):
+        import secrets, hmac
+        from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+        from urllib.parse import unquote
+        token = secrets.token_hex(16)
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                parts = self.path.split("?")[0].split("/")
+                try:
+                    if len(parts) != 3 or not hmac.compare_digest(parts[1], token):
+                        raise ValueError
+                    name = unquote(parts[2])
+                    if not name.endswith(".m4a"):
+                        raise ValueError
+                    f = REC / f"{safe_id(name[:-4])}.m4a"
+                    size = f.stat().st_size
+                except Exception:
+                    self.send_error(404)
+                    return
+                start, end = 0, size - 1
+                m = re.match(r"bytes=(\d*)-(\d*)", self.headers.get("Range", ""))
+                if m and (m.group(1) or m.group(2)):
+                    if m.group(1):
+                        start = int(m.group(1))
+                        end = int(m.group(2)) if m.group(2) else size - 1
+                    else:
+                        start = max(0, size - int(m.group(2)))
+                    end = min(end, size - 1)
+                    self.send_response(206)
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                else:
+                    self.send_response(200)
+                self.send_header("Content-Type", "audio/mp4")
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(end - start + 1))
+                self.end_headers()
+                with open(f, "rb") as fh:
+                    fh.seek(start)
+                    left = end - start + 1
+                    while left > 0:
+                        chunk = fh.read(min(65536, left))
+                        if not chunk:
+                            break
+                        try:
+                            self.wfile.write(chunk)
+                        except (BrokenPipeError, ConnectionResetError):
+                            return
+                        left -= len(chunk)
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.port, self.token = self.httpd.server_address[1], token
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def url(self, mid):
+        from urllib.parse import quote
+        return f"http://127.0.0.1:{self.port}/{self.token}/{quote(mid)}.m4a"
+
+
 def safe_id(mid):
     mid = str(mid or "")
     if not re.fullmatch(r"[\w .()-]{1,120}", mid) or mid.startswith("."):
@@ -837,6 +910,7 @@ class Api:
         self._cal = cal
         self._main = None
         self._upd = Updater()
+        self._audio = None
         self._quit = lambda: None
 
     def status(self):
@@ -873,7 +947,14 @@ class Api:
             return None
         md = NOTES / f"{mid}.md"
         text = md.read_text(encoding="utf-8", errors="replace") if md.exists() else ""
-        return {**meta, "html": render_md(text) if text else "", "has_audio": (REC / f"{mid}.m4a").exists()}
+        has_audio = (REC / f"{mid}.m4a").exists()
+        if has_audio and self._audio is None:
+            try:
+                self._audio = AudioServer()
+            except Exception:
+                pass
+        return {**meta, "html": render_md(text) if text else "", "has_audio": has_audio,
+                "audio_url": self._audio.url(mid) if (has_audio and self._audio) else None}
 
     def retry(self, mid):
         mid = safe_id(mid)
@@ -959,6 +1040,27 @@ class Api:
         threading.Thread(target=self._upd.install, args=(self._quit,), daemon=True).start()
         return {"ok": True}
 
+    def models(self):
+        """Gemini models this key can use for notes (for the Settings list)."""
+        key = get_key()
+        if not key:
+            return []
+        try:
+            from google import genai
+            client = genai.Client(api_key=key)
+            out = set()
+            for m in client.models.list():
+                name = (m.name or "").removeprefix("models/")
+                acts = getattr(m, "supported_actions", None) or []
+                if not name.startswith("gemini") or (acts and "generateContent" not in acts):
+                    continue
+                if any(x in name for x in ("embedding", "image", "tts", "live", "native-audio", "robotics")):
+                    continue
+                out.add(name)
+            return sorted(out, reverse=True)
+        except Exception:
+            return []
+
     def open_key_page(self):
         subprocess.run(["open", "https://aistudio.google.com/apikey"])
 
@@ -995,7 +1097,7 @@ class Api:
 
 # ---------- UI ----------
 
-MAIN_HTML = r"""<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; img-src data:; font-src 'none'; connect-src 'none'; form-action 'none'; base-uri 'none'"><style>
+MAIN_HTML = r"""<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; img-src data:; media-src http://127.0.0.1:*; font-src 'none'; connect-src 'none'; form-action 'none'; base-uri 'none'"><style>
 :root{--bg:#05060a;--glass:rgba(255,255,255,.035);--glass2:rgba(255,255,255,.06);--edge:rgba(255,255,255,.08);--edge2:rgba(140,150,255,.22);
 --text:#eceef5;--dim:#a7abbd;--muted:#6c7086;--blue:#5b6cff;--violet:#8a5cff;--rec:#ff4d5e;--warn:#f5b043;--ok:#5ee0a0}
 *{box-sizing:border-box}
@@ -1021,6 +1123,23 @@ input::placeholder{color:var(--muted)}input:focus{border-color:var(--edge2);box-
 .item .t{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .sd{width:6px;height:6px;border-radius:50%;flex-shrink:0}
 .s-recording,.s-failed{background:var(--rec)}.s-transcribing,.s-stopped{background:var(--warn)}
+.s-transcribing,.s-recording{animation:pulse 1.4s ease-in-out infinite}@keyframes pulse{50%{opacity:.3}}
+.player{position:sticky;top:14px;z-index:5;display:flex;align-items:center;gap:12px;padding:10px 14px 10px 10px;margin:0 0 26px;border-radius:999px;
+background:rgba(14,15,24,.82);border:1px solid var(--edge2);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);box-shadow:0 10px 30px rgba(0,0,0,.35)}
+.pp{width:36px;height:36px;padding:0;border:0;border-radius:50%;display:flex;align-items:center;justify-content:center;background:linear-gradient(135deg,var(--blue),var(--violet));color:#fff;font-size:13px;flex-shrink:0}
+.bar{flex:1;height:6px;border-radius:9px;background:rgba(255,255,255,.08);position:relative;cursor:pointer}.bar:hover{height:8px}
+.fill{position:absolute;inset:0 auto 0 0;width:0;border-radius:9px;background:linear-gradient(90deg,var(--blue),var(--violet))}
+.pt{font-size:12px;color:var(--dim);font-variant-numeric:tabular-nums;min-width:86px;text-align:right}
+.sp{padding:4px 9px;font-size:12px;border-radius:999px}
+.ts{color:#8f9bff;cursor:pointer;font-variant-numeric:tabular-nums;border-radius:5px;padding:0 2px}.ts:hover{background:rgba(91,108,255,.18);color:#fff}
+.working{display:flex;gap:16px;align-items:center}.working b{display:block;color:var(--text);font-weight:600}.working span{font-size:12.5px}
+.wave{display:flex;gap:4px;align-items:center;height:30px}.wave i{display:block;width:4px;height:8px;border-radius:4px;background:linear-gradient(180deg,var(--blue),var(--violet));animation:wv 1s ease-in-out infinite}
+.wave.red i{background:var(--rec)}
+.wave i:nth-child(2){animation-delay:.12s}.wave i:nth-child(3){animation-delay:.24s}.wave i:nth-child(4){animation-delay:.36s}.wave i:nth-child(5){animation-delay:.48s}
+@keyframes wv{0%,100%{height:8px;opacity:.6}50%{height:28px;opacity:1}}
+.skel i{display:block;height:12px;margin:14px 0;border-radius:6px;background:linear-gradient(90deg,rgba(255,255,255,.04),rgba(255,255,255,.10),rgba(255,255,255,.04));background-size:300% 100%;animation:sh 1.6s linear infinite}
+.skel i:nth-child(2){width:86%}.skel i:nth-child(3){width:72%}.skel i:nth-child(4){width:90%}.skel i:nth-child(5){width:60%}
+@keyframes sh{0%{background-position:100% 0}100%{background-position:-100% 0}}
 .item .d{font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
 button{font:inherit;cursor:default;border:1px solid var(--edge);background:var(--glass2);color:var(--text);padding:7px 14px;border-radius:999px;transition:border-color .15s,background .15s}
 button:hover{border-color:var(--edge2);background:rgba(255,255,255,.09)}button:disabled{opacity:.45}
@@ -1135,8 +1254,8 @@ async function openSettings(){view="settings";sel=null;lastList="";loadList();do
       ${d.key_set?`<div class="conn"><span class="cd"></span><div class="ct"><b>Connected</b><span>Saved in Keychain · ends with ${esc(d.key_hint)}</span></div><button onclick="testKey()">Test</button><button onclick="showRow('s_keyrow')">Replace</button></div>`:""}
       <div class="row ${d.key_set?"replace":""}" id="s_keyrow" ${d.key_set?'style="display:none"':""}><input id="s_key" type="password" placeholder="Paste your Gemini API key" autocomplete="off">${d.key_set?"":`<button onclick="testKey()">Test</button>`}</div>
       <div class="help">Get one at <a href="#" onclick="api().open_key_page();return false">aistudio.google.com/apikey</a>. Stored in the macOS Keychain, not in a file.</div><div id="s_keymsg"></div></div>
-    <div class="field"><label>Model</label><input id="s_model" value="${esc(d.model)}" list="models"><datalist id="models"><option>gemini-2.5-pro</option><option>gemini-2.5-flash</option></datalist>
-      <div class="help">Pro: more accurate Lithuanian, slower, costs more. Flash: faster, cheaper.</div></div>
+    <div class="field"><label>Model</label><input id="s_model" value="${esc(d.model)}" list="models"><datalist id="models"></datalist>
+      <div class="help" id="s_models">Loading the models your key can use…</div></div>
     <div class="field"><label>Your microphone</label><select id="s_mic">${micOpt(d.mic,d.devices.filter(x=>!/blackhole|aggregate/i.test(x)))}</select></div>
     <div class="field"><label>Call audio</label><select id="s_sys"><option value="system" ${d.sys==="system"?"selected":""}>Auto (system audio, no BlackHole needed)</option>${[...new Set([d.sys,...d.devices])].filter(x=>x&&x!=="system").map(x=>`<option ${x===d.sys?"selected":""}>${esc(x)}</option>`).join("")}</select>
       <div class="help">${d.sys==="system"?`Status: ${esc(d.tap)}. Records everything your Mac plays (call, videos, notifications). Falls back to BlackHole if unavailable.`:"BlackHole mode: call apps must output to your Multi-Output Device."}</div></div>
@@ -1148,6 +1267,7 @@ async function openSettings(){view="settings";sel=null;lastList="";loadList();do
       <div class="row ${d.calendar?"replace":""}" id="s_icsrow" ${d.calendar?'style="display:none"':""}><input id="s_ics" type="password" placeholder="Secret address in iCal format (…/private-…/basic.ics)"></div>
       <div class="help">Google Calendar → Settings → your calendar → Integrate calendar → <b>Secret address in iCal format</b>.</div></div>
     <button class="go" style="padding:10px 22px" onclick="saveSettings(this)">Save</button><div id="s_msg"></div></div>`;
+  loadModels();
 }
 let updState="";
 async function renderUpd(){const u=await api().update_status();const sig=JSON.stringify(u);if(sig===updState)return;updState=sig;const el=$("upd");
@@ -1158,6 +1278,10 @@ async function renderUpd(){const u=await api().update_status();const sig=JSON.st
 async function installUpdate(){const r=await api().install_update();if(!r.ok){alertBox(r.error);return}updState="";renderUpd()}
 async function checkUpdate(){await api().check_update();updState="";await renderUpd();if(view==="settings")openSettings()}
 function alertBox(msg){const el=$("upd");el.insertAdjacentHTML("beforeend",`<div class="upderr">${esc(msg)}</div>`)}
+async function loadModels(){const list=await api().models();const dl=$("models"),h=$("s_models");if(!dl)return;
+  dl.innerHTML=list.map(x=>`<option value="${esc(x)}">`).join("");
+  h.textContent=list.length?`Available: ${list.slice(0,6).join(", ")}${list.length>6?"…":""}. Pro models: more accurate, slower, cost more.`:"Couldn't load the model list (check the API key).";
+  if(list.length&&!list.includes($("s_model").value))h.innerHTML=`<span style="color:#ff8a96">“${esc($("s_model").value)}” isn't available for your key.</span> `+esc(h.textContent)}
 function showRow(id){const r=$(id);r.style.display="flex";r.querySelector("input").focus()}
 async function disconnectCal(){await api().set_calendar("");cal=await api().calendar();homeSig="";openSettings()}
 async function testKey(){const m=$("s_keymsg");m.className="hint";m.textContent="Testing…";const r=await api().test_key($("s_key").value);m.className=r.ok?"ok":"err";m.textContent=r.ok?r.msg:r.error}
@@ -1200,13 +1324,31 @@ async function loadDoc(){
   if(!sel||document.activeElement===$("h"))return;
   const m=await api().get(sel);if(!m)return;const sig=JSON.stringify(m);if(sig===lastDoc)return;lastDoc=sig;
   let note="";
-  if(m.status==="recording")note=`<div class="note">Recording… notes appear here after you stop.</div>`;
-  else if(m.status==="transcribing")note=`<div class="note">Making notes… about a minute per 10 minutes of audio.</div>`;
+  const wave=c=>`<div class="wave ${c}"><i></i><i></i><i></i><i></i><i></i></div>`;
+  if(m.status==="recording")note=`<div class="note working">${wave("red")}<div><b>Recording…</b><span>Notes appear here after you stop.</span></div></div>`;
+  else if(m.status==="transcribing")note=`<div class="note working">${wave("")}<div><b>Making notes…</b><span>Gemini is listening to the recording · about a minute per 10 minutes of audio</span></div></div><div class="skel"><i></i><i></i><i></i><i></i><i></i></div>`;
   else if(m.status==="failed"||m.status==="stopped")note=`<div class="note"><div class="err" style="margin:0">${esc(m.error||"Not transcribed yet.")}</div>${m.has_audio?`<button class="go" onclick="retry()">Transcribe</button>`:""}</div>`;
-  $("main").innerHTML=`<div class="doc"><div class="head"><h1 id="h" contenteditable="true" spellcheck="false" title="Click to rename" onkeydown="if(event.key==='Enter'){event.preventDefault();this.blur()}" onblur="rename(this)">${esc(m.name)}</h1>
+  const keep=$("pl")&&$("pl").dataset.mid===sel&&m.audio_url?$("pl"):null;
+  $("main").innerHTML=`<div class="doc"><div id="plslot"></div><div class="head"><h1 id="h" contenteditable="true" spellcheck="false" title="Click to rename" onkeydown="if(event.key==='Enter'){event.preventDefault();this.blur()}" onblur="rename(this)">${esc(m.name)}</h1>
     <div class="actions">${m.html?`<button onclick="copyNotes(this)">Copy</button>`:""}<button onclick="api().reveal(sel)">Finder</button></div></div>
     <div class="sub">${when(m.started)}${m.duration?" · "+clock(m.duration):""}${m.model?" · "+esc(m.model):""}</div>${note}<div class="body">${m.html||""}</div></div>`;
+  if(keep)$("plslot").replaceWith(keep);
+  else if(m.audio_url&&m.status!=="recording")$("plslot").replaceWith(makePlayer(m.audio_url,sel));
 }
+function makePlayer(url,mid){
+  const d=document.createElement("div");d.className="player";d.id="pl";d.dataset.mid=mid;
+  d.innerHTML=`<button class="pp" id="pp" title="Play / pause (space)">▶</button><div class="bar" id="bar"><div class="fill" id="fill"></div></div><span class="pt" id="pt">0:00</span><button class="sp" id="sp" title="Speed">1×</button>`;
+  const a=document.createElement("audio");a.id="au";a.preload="metadata";a.src=url;d.appendChild(a);
+  const fmt=t=>clock(isFinite(t)?t:0);
+  const upd=()=>{d.querySelector("#fill").style.width=(a.duration?100*a.currentTime/a.duration:0)+"%";d.querySelector("#pt").textContent=fmt(a.currentTime)+" / "+fmt(a.duration)};
+  a.addEventListener("timeupdate",upd);a.addEventListener("loadedmetadata",upd);
+  a.addEventListener("play",()=>d.querySelector("#pp").textContent="❚❚");a.addEventListener("pause",()=>d.querySelector("#pp").textContent="▶");
+  d.querySelector("#pp").onclick=()=>a.paused?a.play():a.pause();
+  d.querySelector("#bar").onclick=e=>{const r=e.currentTarget.getBoundingClientRect();if(a.duration)a.currentTime=a.duration*(e.clientX-r.left)/r.width};
+  const speeds=[1,1.25,1.5,2];d.querySelector("#sp").onclick=e=>{a.playbackRate=speeds[(speeds.indexOf(a.playbackRate)+1)%speeds.length];e.target.textContent=a.playbackRate+"×"};
+  return d}
+document.addEventListener("click",e=>{const t=e.target.closest(".ts");const a=$("au");if(t&&a){a.currentTime=+t.dataset.t;a.play()}});
+document.addEventListener("keydown",e=>{const a=$("au");if(e.code==="Space"&&a&&!["INPUT","TEXTAREA"].includes(document.activeElement.tagName)&&!document.activeElement.isContentEditable){e.preventDefault();a.paused?a.play():a.pause()}});
 async function retry(){await api().retry(sel);lastDoc="";await tick()}
 async function rename(el){const n=el.textContent.trim();if(n){await api().rename(sel,n);lastDoc="";lastList="";tick()}}
 async function copyNotes(b){await api().copy(sel);b.textContent="Copied";setTimeout(()=>b.textContent="Copy",1500)}
@@ -1220,7 +1362,7 @@ window.addEventListener("pywebviewready",async()=>{
 });
 </script></body></html>"""
 
-PILL_HTML = r"""<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; img-src data:; font-src 'none'; connect-src 'none'; form-action 'none'; base-uri 'none'"><style>
+PILL_HTML = r"""<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; img-src data:; media-src http://127.0.0.1:*; font-src 'none'; connect-src 'none'; form-action 'none'; base-uri 'none'"><style>
 html,body{margin:0;height:100%;background:transparent;overflow:hidden;font:13px -apple-system,BlinkMacSystemFont,sans-serif;-webkit-user-select:none;cursor:default;color:#eceef5}
 .p{position:absolute;inset:4px;border-radius:999px;background:rgba(8,9,16,.9);border:1px solid rgba(140,150,255,.28);box-shadow:0 6px 24px rgba(0,0,0,.4),0 0 24px rgba(91,108,255,.25);
 display:flex;align-items:center;gap:9px;padding:0 6px 0 14px;backdrop-filter:blur(20px)}
