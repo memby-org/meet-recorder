@@ -38,6 +38,15 @@ jobs:
           swiftc -O -o build/meet-audiotap build/main.swift \
             -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker build/Info.plist
 
+      - name: Build app icon
+        run: |
+          mkdir -p build/Meet.iconset
+          for s in 16 32 128 256 512; do
+            sips -z $s $s assets/icon.png --out build/Meet.iconset/icon_${s}x${s}.png >/dev/null
+            d=$((s*2)); sips -z $d $d assets/icon.png --out build/Meet.iconset/icon_${s}x${s}@2x.png >/dev/null
+          done
+          iconutil -c icns build/Meet.iconset -o build/Meet.icns
+
       - name: Install Python packages
         run: pip install -r requirements.txt pyinstaller
 

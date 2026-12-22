@@ -13,6 +13,7 @@ coll = COLLECT(exe, a.binaries, a.datas, name="Meet")
 app = BUNDLE(
     coll,
     name="Meet.app",
+    icon="build/Meet.icns",
     bundle_identifier="org.memby.meet",
     info_plist={
         "CFBundleName": "Meet",
