@@ -118,6 +118,8 @@ PROMPT = """You are given a meeting recording (Google Meet/Slack, mostly Lithuan
 The audio is STEREO: the LEFT channel is {me} (the user's own mic); the RIGHT channel is the
 other participants (call audio). Label left-channel speech "{me}".
 If speech is too faint or unclear, write "(neaišku)" instead of guessing words.
+If the recording contains little or no intelligible speech, output only "# (no speech)" and stop.
+Never invent people, names, topics or tasks that are not clearly audible.
 Write the notes in the meeting's main language. Be precise; never invent tasks, names or dates
 that were not said.
 
@@ -770,9 +772,18 @@ class Recorder:
             finalize_audio(mid)
             if not audio.exists():
                 raise RuntimeError("Recording file is missing.")
-            if loudness(audio) < -50:
-                raise RuntimeError("Recording is silent. Turn on Terminal in System Settings > "
-                                   "Privacy & Security > Microphone, then restart Terminal.")
+            meta = load_meta(mid) or {}
+            dur = meta.get("duration") or 0
+            got = meta.get("audio_seconds") or {}
+            heard = max(got.get("mic") or 0, got.get("call") or 0)
+            perm = ("Check System Settings → Privacy & Security → Microphone and → Screen & System Audio "
+                    "Recording: Meet must be allowed in both. Then quit and reopen Meet.")
+            if dur >= 5 and got and heard < dur * 0.5 and not meta.get("force"):
+                raise RuntimeError(f"Almost no audio was captured: microphone {got.get('mic') or 0} s and call "
+                                   f"{got.get('call') or 0} s of a {dur} s recording. Notes were not made, so "
+                                   f"nothing gets invented. {perm}")
+            if loudness(audio) < -45 and not meta.get("force"):
+                raise RuntimeError(f"The recording is silent. Notes were not made, so nothing gets invented. {perm}")
             text = transcribe(audio)
             (NOTES / f"{mid}.md").write_text(text, encoding="utf-8")
             update_meta(mid, status="done", error=None, model=MODEL)
@@ -1183,8 +1194,9 @@ class Api:
         return {**meta, "html": render_md(text) if text else "", "has_audio": has_audio,
                 "audio_url": self._audio.url(mid) if (has_audio and self._audio) else None}
 
-    def retry(self, mid):
+    def retry(self, mid, force=False):
         mid = safe_id(mid)
+        update_meta(mid, force=bool(force))
         return self._rec.process(mid)
 
     def delete(self, mid, what="all"):
@@ -1585,6 +1597,7 @@ async function loadModels(){const list=await api().models();const dl=$("models")
   dl.innerHTML=list.map(x=>`<option value="${esc(x)}">`).join("");
   h.textContent=list.length?`Available: ${list.slice(0,6).join(", ")}${list.length>6?"…":""}. Pro models: more accurate, slower, cost more.`:"Couldn't load the model list (check the API key).";
   if(list.length&&!list.includes($("s_model").value))h.innerHTML=`<span style="color:#ff8a96">“${esc($("s_model").value)}” isn't available for your key.</span> `+esc(h.textContent)}
+async function renameLive(el){const n=el.textContent.trim();if(n&&st.id&&n!==st.name){await api().rename(st.id,n);lastList="";loadList(true)}}
 function showRow(id){const r=$(id);r.style.display="flex";r.querySelector("input").focus()}
 async function disconnectCal(){await api().set_calendar("");cal=await api().calendar();homeSig="";openSettings()}
 async function testKey(){const m=$("s_keymsg");m.className="hint";m.textContent="Testing…";const r=await api().test_key($("s_key").value);m.className=r.ok?"ok":"err";m.textContent=r.ok?r.msg:r.error}
@@ -1596,11 +1609,11 @@ function renderHome(){
   if(sel||view==="settings")return;
   const evs=cal.events||[];
   const sig=JSON.stringify([st.recording,st.id,cal,showCalForm,user,keyOk]);
-  if(sig===homeSig){if(st.recording&&$("t"))$("t").textContent=clock(Date.now()/1000-st.started);return}
+  if(sig===homeSig||document.activeElement===$("recname")){if(st.recording&&$("t"))$("t").textContent=clock(Date.now()/1000-st.started);return}
   homeSig=sig;
   if(st.recording){
     $("main").innerHTML=`<div class="home"><div class="orb rec"></div><div class="hello2" style="margin:0">Recording</div>
-      <div class="timer" id="t">${clock(Date.now()/1000-st.started)}</div><div class="hello" style="font-size:20px;margin-bottom:28px"><b>${esc(st.name)}</b></div>
+      <div class="timer" id="t">${clock(Date.now()/1000-st.started)}</div><div class="hello" style="font-size:20px;margin-bottom:28px"><b id="recname" contenteditable="true" spellcheck="false" title="Click to rename" style="outline:none;border-radius:6px;padding:0 4px" onkeydown="if(event.key==='Enter'){event.preventDefault();this.blur()}" onblur="renameLive(this)">${esc(st.name)}</b> <span style="font-size:13px;color:var(--muted)">✎</span></div>
       <button class="stopb" onclick="stopRec()">Stop &amp; make notes</button><div class="hint">You can close this window — the pill on screen keeps showing the recording.</div></div>`;
     return}
   const nowIso=new Date(Date.now()+6e4-new Date().getTimezoneOffset()*6e4).toISOString().slice(0,16);
@@ -1631,7 +1644,7 @@ async function loadDoc(){
   if(m.status==="recording")note=`<div class="note working">${wave("red")}<div><b>Recording…</b><span>Notes appear here after you stop.</span></div></div>`;
   else if(m.status==="transcribing")note=`<div class="note working">${wave("")}<div><b>Making notes…</b><span>Gemini is listening to the recording · about a minute per 10 minutes of audio</span></div></div><div class="skel"><i></i><i></i><i></i><i></i><i></i></div>`;
   if(m.warning&&m.status==="done")note=`<div class="note" style="border-color:rgba(245,176,67,.35);color:#f5c97a">${esc(m.warning)}</div>`;
-  else if(m.status==="failed"||m.status==="stopped")note=`<div class="note"><div class="err" style="margin:0">${esc(m.error||"Not transcribed yet.")}</div>${m.has_audio?`<button class="go" onclick="retry()">Transcribe</button>`:""}</div>`;
+  else if(m.status==="failed"||m.status==="stopped")note=`<div class="note"><div class="err" style="margin:0">${esc(m.error||"Not transcribed yet.")}</div>${m.has_audio?`<button class="go" onclick="retry()">Transcribe</button>${/no audio|silent/i.test(m.error||"")?`<button style="margin-left:8px" onclick="retry(true)">Make notes anyway</button>`:""}`:""}</div>`;
   const keep=$("pl")&&$("pl").dataset.mid===sel&&m.audio_url?$("pl"):null;
   $("main").innerHTML=`<div class="doc"><div id="plslot"></div><div class="head"><h1 id="h" contenteditable="true" spellcheck="false" title="Click to rename" onkeydown="if(event.key==='Enter'){event.preventDefault();this.blur()}" onblur="rename(this)">${esc(m.name)}</h1>
     <div class="actions">${m.html?`<button class="go" onclick="copyNotes(this,'summary')">Copy summary &amp; tasks</button><button onclick="copyNotes(this,'all')">Copy all</button>`:""}<button class="fbtn" onclick="folderMenu(this)">📁 ${esc((folders.find(f=>f.id===m.folder)||{name:"Inbox"}).name)} ▾</button><button onclick="api().reveal(sel)">Finder</button><button class="del" onclick="askDelete(${m.has_audio},${!!m.html})">Delete</button></div></div><div id="delbox"></div>
@@ -1658,7 +1671,7 @@ function askDelete(audio,notes){$("delbox").innerHTML=`<div class="note delask">
 async function doDelete(what){const r=await api().delete(sel,what);if(!r.ok){$("delbox").innerHTML=`<div class="note"><div class="err" style="margin:0">${esc(r.error)}</div></div>`;return}
   const p=$("pl");if(p){const a=p.querySelector("audio");if(a)a.pause();p.remove()}
   if(what==="all"){sel=null;lastList="";goHome()}else{lastDoc="";lastList="";tick()}}
-async function retry(){await api().retry(sel);lastDoc="";await tick()}
+async function retry(force){await api().retry(sel,!!force);lastDoc="";await tick()}
 async function rename(el){const n=el.textContent.trim();if(n){await api().rename(sel,n);lastDoc="";lastList="";tick()}}
 async function copyNotes(b,part){const t=b.innerHTML;await api().copy(sel,part);b.textContent="Copied ✓";setTimeout(()=>b.innerHTML=t,1500)}
 
