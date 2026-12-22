@@ -21,6 +21,7 @@ BIN.mkdir()
 for f in BIN.iterdir():
     f.chmod(0o755)
 os.environ["PATH"] = f"{BIN}:{os.environ['PATH']}"
+os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", str(Path.home() / ".cache" / "ms-playwright"))  # before HOME changes
 os.environ["HOME"] = str(TMP / "home")
 (TMP / "home").mkdir()
 
