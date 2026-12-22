@@ -44,11 +44,10 @@ def save_config(**kw):
     cfg = {**load_config(), **kw}
     cfg = {k: v for k, v in cfg.items() if v not in (None, "")}
     CONFIG.parent.mkdir(parents=True, exist_ok=True)
-    CONFIG.write_text(json.dumps(cfg, indent=2))
-    try:
-        CONFIG.chmod(0o600)  # holds the private calendar link
-    except Exception:
-        pass
+    fd = os.open(CONFIG, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)  # holds the private calendar link
+    with os.fdopen(fd, "w") as f:
+        f.write(json.dumps(cfg, indent=2))
+    os.chmod(CONFIG, 0o600)
 
 
 def apply_settings():
@@ -76,8 +75,11 @@ def get_key():
 
 def set_key(key):
     import getpass
-    r = subprocess.run(["security", "add-generic-password", "-U", "-a", getpass.getuser(),
-                        "-s", KEYCHAIN_SERVICE, "-w", key], capture_output=True, text=True)
+    if not re.fullmatch(r"[A-Za-z0-9_\-]{20,200}", key):
+        raise RuntimeError("That doesn't look like a Gemini API key.")
+    # sent through stdin of `security -i`, so the key is not visible in the process list
+    cmd = f'add-generic-password -U -a "{getpass.getuser()}" -s "{KEYCHAIN_SERVICE}" -w "{key}"\n'
+    r = subprocess.run(["security", "-i"], input=cmd, capture_output=True, text=True)
     if r.returncode != 0:
         raise RuntimeError(r.stderr.strip() or "Could not save the key to Keychain.")
 
@@ -237,7 +239,11 @@ def list_meetings(q=""):
 def render_md(text):
     import markdown
     text = re.sub(r"^[*-]\s+([*-]\s+\[[ xX]\])", r"\1", text, flags=re.M)  # "*   - [ ]" -> "- [ ]"
+    # The transcript comes from an AI listening to other people: treat it as untrusted.
+    # Escape raw HTML so a spoken/injected "<img onerror=...>" is shown as text, never run.
+    text = text.replace("&", "&amp;").replace("<", "&lt;")
     html = markdown.markdown(text, extensions=["sane_lists", "nl2br"])
+    html = re.sub(r"</?(a|img)\b[^>]*>", "", html, flags=re.I)  # no links or remote images either
     html = re.sub(r"<li>\s*\[ \]\s*", '<li class="task">', html)
     html = re.sub(r"<li>\s*\[x\]\s*", '<li class="task done">', html, flags=re.I)
     return html
@@ -620,15 +626,15 @@ class Recorder:
 
 # ---------- calendar (Google Calendar via its private iCal link) ----------
 
-def parse_events(ics_bytes, day=None):
-    """Today's timed events from an .ics feed, recurring ones included, in local time."""
+def parse_events(ics_bytes, day=None, days=7):
+    """Timed events from an .ics feed for `days` days from `day`, recurring ones included, in local time."""
     import icalendar, recurring_ical_events
     from datetime import timedelta
     day = day or datetime.now()
     start = day.replace(hour=0, minute=0, second=0, microsecond=0)
     cal = icalendar.Calendar.from_ical(ics_bytes)
     out = []
-    for ev in recurring_ical_events.of(cal).between(start, start + timedelta(days=1)):
+    for ev in recurring_ical_events.of(cal).between(start, start + timedelta(days=days)):
         s, e = ev.get("DTSTART"), ev.get("DTEND")
         if not s or not isinstance(s.dt, datetime):
             continue  # skip all-day events
@@ -665,7 +671,14 @@ class Calendar:
             with self.lock:
                 self.events, self.error, self.fetched = evs, None, time.time()
         except Exception as e:
-            self.error = f"Could not load calendar: {str(e)[:160]}"
+            code = getattr(getattr(e, "response", None), "status_code", None)
+            if code == 404:
+                self.error = "Google says this link doesn't exist. Copy the Secret address in iCal format again."
+            elif code:
+                self.error = f"Google Calendar answered with error {code}."
+            else:
+                self.error = "Could not reach Google Calendar. Check your internet connection."
+            # never include the URL itself: it is a password to the calendar
 
     def loop(self, on_change):
         while True:
@@ -688,6 +701,13 @@ class Calendar:
     def find(self, uid):
         with self.lock:
             return next((e for e in self.events if e["uid"] == uid), None)
+
+
+def safe_id(mid):
+    mid = str(mid or "")
+    if not re.fullmatch(r"[\w .()-]{1,120}", mid) or mid.startswith("."):
+        raise ValueError("bad meeting id")
+    return mid
 
 
 class Api:
@@ -726,6 +746,7 @@ class Api:
         return list_meetings(q or "")
 
     def get(self, mid):
+        mid = safe_id(mid)
         meta = load_meta(mid)
         if not meta:
             return None
@@ -734,15 +755,18 @@ class Api:
         return {**meta, "html": render_md(text) if text else "", "has_audio": (REC / f"{mid}.m4a").exists()}
 
     def retry(self, mid):
+        mid = safe_id(mid)
         return self._rec.process(mid)
 
     def rename(self, mid, name):
+        mid = safe_id(mid)
         name = (name or "").strip()
         if name:
             update_meta(mid, name=name)
         return {"ok": bool(name)}
 
     def copy(self, mid):
+        mid = safe_id(mid)
         md = NOTES / f"{mid}.md"
         if md.exists():
             subprocess.run(["pbcopy"], input=md.read_bytes())
@@ -750,6 +774,7 @@ class Api:
         return {"ok": False}
 
     def reveal(self, mid):
+        mid = safe_id(mid)
         target = NOTES / f"{mid}.md"
         if not target.exists():
             target = REC / f"{mid}.m4a"
@@ -773,6 +798,7 @@ class Api:
         return {"key_set": bool(key), "key_hint": key[-4:] if key else "",
                 "model": MODEL, "mic": MIC, "sys": SYS, "me": ME if ME != "the user" else "",
                 "folder": str(OUT).replace(str(Path.home()), "~"), "tap": TAP["status"], "calendar": bool(cfg.get("ics_url")),
+                "cal_count": len(self.calendar()["events"]), "cal_error": self._cal.error,
                 "devices": devices}
 
     def save_settings(self, d):
@@ -813,14 +839,16 @@ class Api:
     def calendar(self):
         now = datetime.now().isoformat(timespec="minutes")
         with self._cal.lock:
-            evs = [e for e in self._cal.events if e["end"] > now]
+            evs = [e for e in self._cal.events if e["end"] > now][:6]
         return {"connected": bool(self._cal.url), "error": self._cal.error,
                 "events": [{**e, "recorded": e["uid"] in self._cal.recorded} for e in evs]}
 
     def set_calendar(self, url):
         url = (url or "").strip()
-        if url and not re.match(r"^https://calendar\.google\.com/calendar/ical/.+\.ics$", url):
-            return {"ok": False, "error": "Paste the 'Secret address in iCal format' link (ends with .ics)."}
+        if url and not re.match(r"^https://calendar\.google\.com/calendar/ical/[^/\s]+/private-[A-Za-z0-9]+/basic\.ics$", url):
+            if "/public/" in url:
+                return {"ok": False, "error": "That's the Public address. Copy the Secret address in iCal format instead."}
+            return {"ok": False, "error": "Paste the 'Secret address in iCal format' link (…/private-…/basic.ics)."}
         save_config(ics_url=url or None)
         self._cal.refresh()
         self._rec.on_change()
@@ -829,7 +857,7 @@ class Api:
 
 # ---------- UI ----------
 
-MAIN_HTML = r"""<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+MAIN_HTML = r"""<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src 'none'; connect-src 'none'; form-action 'none'; base-uri 'none'"><style>
 :root{--bg:#05060a;--glass:rgba(255,255,255,.035);--glass2:rgba(255,255,255,.06);--edge:rgba(255,255,255,.08);--edge2:rgba(140,150,255,.22);
 --text:#eceef5;--dim:#a7abbd;--muted:#6c7086;--blue:#5b6cff;--violet:#8a5cff;--rec:#ff4d5e;--warn:#f5b043;--ok:#5ee0a0}
 *{box-sizing:border-box}
@@ -888,6 +916,12 @@ box-shadow:0 0 0 1px rgba(255,255,255,.25) inset,0 10px 60px rgba(255,77,94,.5),
 .field .row{display:flex;gap:8px}.field .help{font-size:12px;color:var(--muted);margin-top:6px}.field .help a{color:var(--dim)}
 select{width:100%;padding:9px 12px;border:1px solid var(--edge);border-radius:12px;background:rgba(255,255,255,.04);color:var(--text);font:inherit;outline:none;-webkit-appearance:none}
 .ok{color:var(--ok);font-size:12px;margin-top:8px}
+.conn{display:flex;align-items:center;gap:12px;padding:12px 12px 12px 16px;border:1px solid rgba(94,224,160,.28);background:rgba(94,224,160,.07);border-radius:14px}
+.conn.bad{border-color:rgba(255,77,94,.35);background:rgba(255,77,94,.07)}
+.conn .cd{width:9px;height:9px;border-radius:50%;background:var(--ok);box-shadow:0 0 10px var(--ok);flex-shrink:0}
+.conn.bad .cd{background:var(--rec);box-shadow:0 0 10px var(--rec)}
+.conn .ct{flex:1;min-width:0}.conn .ct b{display:block;font-weight:600;color:var(--text)}.conn .ct span{font-size:12px;color:var(--dim)}
+.conn button{padding:6px 12px;font-size:12.5px}.replace{margin-top:8px}
 .keywarn{margin-top:18px}
 .err{color:#ff8a96;font-size:12px;margin-top:10px}.hint{color:var(--muted);font-size:12px;margin-top:10px}
 .doc{max-width:720px;margin:0 auto;padding:48px 44px 96px}
@@ -923,6 +957,8 @@ const $=id=>document.getElementById(id);
 const esc=s=>(s||"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const clock=s=>{s=Math.max(0,Math.floor(s));const h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;return(h?h+":"+String(m).padStart(2,"0"):m)+":"+String(x).padStart(2,"0")};
 const hm=iso=>iso?iso.slice(11,16):"";
+const day=iso=>{const d=new Date(iso.slice(0,10)+"T12:00"),t=new Date();const k=x=>x.toDateString();
+  if(k(d)===k(t))return"";const tm=new Date(t);tm.setDate(t.getDate()+1);if(k(d)===k(tm))return"Tomorrow ";return d.toLocaleDateString("en-GB",{weekday:"short"})+" "};
 const when=iso=>iso?new Date(iso).toLocaleString("lt-LT",{month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit"}):"";
 const api=()=>window.pywebview.api;
 const greet=()=>{const h=new Date().getHours();return h<5?"Good night":h<12?"Good morning":h<18?"Good afternoon":"Good evening"};
@@ -940,7 +976,7 @@ function group(iso){const d=new Date(iso),n=new Date();const day=x=>new Date(x.g
 async function loadList(){
   const items=await api().list($("q").value);const sig=JSON.stringify(items)+sel;if(sig===lastList)return;lastList=sig;
   let g="",h="";for(const m of items){const gg=group(m.started);if(gg!==g){g=gg;h+=`<div class="grp">${g}</div>`}
-    h+=`<div class="item ${m.id===sel?"sel":""}" onclick="pick('${m.id}')" title="${esc(m.snippet)}">${m.status!=="done"?`<span class="sd s-${m.status}"></span>`:""}<span class="t">${esc(m.name)}</span><span class="d">${hm(m.started)}</span></div>`}
+    h+=`<div class="item ${m.id===sel?"sel":""}" data-id="${esc(m.id)}" onclick="pick(this.dataset.id)" title="${esc(m.snippet)}">${m.status!=="done"?`<span class="sd s-${m.status}"></span>`:""}<span class="t">${esc(m.name)}</span><span class="d">${hm(m.started)}</span></div>`}
   $("list").innerHTML=h||`<div class="grp">No meetings yet</div>`;
 }
 function pick(id){view="home";document.querySelector(".gear").classList.remove("on");sel=id;lastList="";lastDoc="";homeSig="";loadList();loadDoc()}
@@ -951,8 +987,10 @@ async function openSettings(){view="settings";sel=null;lastList="";loadList();do
   const opt=(v,list)=>{const l=[...new Set([v,...list])].filter(Boolean);return l.map(x=>`<option ${x===v?"selected":""}>${esc(x)}</option>`).join("")};
   const micOpt=(v,list)=>`<option value="default" ${v==="default"?"selected":""}>Auto (follows your Mac's input)</option>`+[...new Set([v,...list])].filter(x=>x&&x!=="default").map(x=>`<option ${x===v?"selected":""}>${esc(x)}</option>`).join("");
   $("main").innerHTML=`<div class="set"><h1>Settings</h1>
-    <div class="field"><label>Gemini API key</label><div class="row"><input id="s_key" type="password" placeholder="${d.key_set?"Saved in Keychain · ends with "+esc(d.key_hint):"Paste your key"}" autocomplete="off"><button onclick="testKey()">Test</button></div>
-      <div class="help">Get one at <a href="#" onclick="api().open_key_page();return false">aistudio.google.com/apikey</a>. Stored in the macOS Keychain, not in a file. Leave empty to keep the saved key.</div><div id="s_keymsg"></div></div>
+    <div class="field"><label>Gemini API key</label>
+      ${d.key_set?`<div class="conn"><span class="cd"></span><div class="ct"><b>Connected</b><span>Saved in Keychain · ends with ${esc(d.key_hint)}</span></div><button onclick="testKey()">Test</button><button onclick="showRow('s_keyrow')">Replace</button></div>`:""}
+      <div class="row ${d.key_set?"replace":""}" id="s_keyrow" ${d.key_set?'style="display:none"':""}><input id="s_key" type="password" placeholder="Paste your Gemini API key" autocomplete="off">${d.key_set?"":`<button onclick="testKey()">Test</button>`}</div>
+      <div class="help">Get one at <a href="#" onclick="api().open_key_page();return false">aistudio.google.com/apikey</a>. Stored in the macOS Keychain, not in a file.</div><div id="s_keymsg"></div></div>
     <div class="field"><label>Model</label><input id="s_model" value="${esc(d.model)}" list="models"><datalist id="models"><option>gemini-2.5-pro</option><option>gemini-2.5-flash</option></datalist>
       <div class="help">Pro: more accurate Lithuanian, slower, costs more. Flash: faster, cheaper.</div></div>
     <div class="field"><label>Your microphone</label><select id="s_mic">${micOpt(d.mic,d.devices.filter(x=>!/blackhole|aggregate/i.test(x)))}</select></div>
@@ -960,10 +998,15 @@ async function openSettings(){view="settings";sel=null;lastList="";loadList();do
       <div class="help">${d.sys==="system"?`Status: ${esc(d.tap)}. Records everything your Mac plays (call, videos, notifications). Falls back to BlackHole if unavailable.`:"BlackHole mode: call apps must output to your Multi-Output Device."}</div></div>
     <div class="field"><label>Your name in transcripts</label><input id="s_me" value="${esc(d.me)}" placeholder="e.g. Paulius"></div>
     <div class="field"><label>Notes folder</label><input id="s_folder" value="${esc(d.folder)}"></div>
-    <div class="field"><label>Google Calendar ${d.calendar?"· connected":""}</label><input id="s_ics" type="password" placeholder="${d.calendar?"Connected · paste a new link to replace":"Secret address in iCal format (…/basic.ics)"}">
-      <div class="help">Google Calendar → Settings → your calendar → Integrate calendar → Secret address in iCal format.</div></div>
+    <div class="field"><label>Google Calendar</label>
+      ${d.calendar?(d.cal_error?`<div class="conn bad"><span class="cd"></span><div class="ct"><b>Can't load calendar</b><span>${esc(d.cal_error)}</span></div><button onclick="showRow('s_icsrow')">Replace link</button><button onclick="disconnectCal()">Disconnect</button></div>`
+        :`<div class="conn"><span class="cd"></span><div class="ct"><b>Connected</b><span>${d.cal_count?"Next meetings are showing on the home screen":"No meetings in the next 7 days"}</span></div><button onclick="showRow('s_icsrow')">Replace link</button><button onclick="disconnectCal()">Disconnect</button></div>`):""}
+      <div class="row ${d.calendar?"replace":""}" id="s_icsrow" ${d.calendar?'style="display:none"':""}><input id="s_ics" type="password" placeholder="Secret address in iCal format (…/private-…/basic.ics)"></div>
+      <div class="help">Google Calendar → Settings → your calendar → Integrate calendar → <b>Secret address in iCal format</b>.</div></div>
     <button class="go" style="padding:10px 22px" onclick="saveSettings(this)">Save</button><div id="s_msg"></div></div>`;
 }
+function showRow(id){const r=$(id);r.style.display="flex";r.querySelector("input").focus()}
+async function disconnectCal(){await api().set_calendar("");cal=await api().calendar();homeSig="";openSettings()}
 async function testKey(){const m=$("s_keymsg");m.className="hint";m.textContent="Testing…";const r=await api().test_key($("s_key").value);m.className=r.ok?"ok":"err";m.textContent=r.ok?r.msg:r.error}
 async function saveSettings(b){b.disabled=true;const r=await api().save_settings({key:$("s_key").value,model:$("s_model").value,mic:$("s_mic").value,sys:$("s_sys").value,me:$("s_me").value,folder:$("s_folder").value,ics:$("s_ics").value});
   b.disabled=false;const m=$("s_msg");m.className=r.ok?"ok":"err";m.textContent=r.ok?"Saved.":r.error;
@@ -982,8 +1025,8 @@ function renderHome(){
     return}
   const nowIso=new Date(Date.now()+6e4-new Date().getTimezoneOffset()*6e4).toISOString().slice(0,16);
   const chips=evs.map(e=>{const now=e.start<=nowIso&&!e.recorded;
-    return `<button class="chip ${e.recorded?"done":""} ${now?"now":""}" ${e.recorded?"disabled":""} onclick="recEvent('${esc(e.uid)}')"><span class="ic"></span><b>${hm(e.start)}</b>${esc(e.title)}</button>`}).join("");
-  const calPart=cal.connected?(cal.error?`<div class="err">${esc(cal.error)} <a href="#" style="color:inherit" onclick="showCalForm=true;homeSig='';renderHome()">Fix link</a></div>`:(evs.length?`<div class="chips">${chips}</div>`:`<div class="hint">No more meetings in your calendar today.</div>`))
+    return `<button class="chip ${e.recorded?"done":""} ${now?"now":""}" ${e.recorded?"disabled":""} data-uid="${esc(e.uid)}" onclick="recEvent(this.dataset.uid)"><span class="ic"></span><b>${day(e.start)}${hm(e.start)}</b>${esc(e.title)}</button>`}).join("");
+  const calPart=cal.connected?(cal.error?`<div class="err">${esc(cal.error)} <a href="#" style="color:inherit" onclick="showCalForm=true;homeSig='';renderHome()">Fix link</a></div>`:(evs.length?`<div class="chips">${chips}</div>`:`<div class="hint">No meetings in your calendar for the next 7 days.</div>`))
     :`<div class="chips"><button class="chip" onclick="showCalForm=true;homeSig='';renderHome()"><span class="ic"></span>Connect Google Calendar</button></div>`;
   const form=showCalForm?`<div class="cal">Google Calendar → <b>Settings</b> → pick your calendar → <b>Integrate calendar</b> → copy <b>Secret address in iCal format</b>.
       <div class="row"><input id="ics" placeholder="https://calendar.google.com/calendar/ical/…/basic.ics"><button class="go" onclick="saveCal()">Connect</button></div>
@@ -1024,7 +1067,7 @@ window.addEventListener("pywebviewready",async()=>{
 });
 </script></body></html>"""
 
-PILL_HTML = r"""<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+PILL_HTML = r"""<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src 'none'; connect-src 'none'; form-action 'none'; base-uri 'none'"><style>
 html,body{margin:0;height:100%;background:transparent;overflow:hidden;font:13px -apple-system,BlinkMacSystemFont,sans-serif;-webkit-user-select:none;cursor:default;color:#eceef5}
 .p{position:absolute;inset:4px;border-radius:999px;background:rgba(8,9,16,.9);border:1px solid rgba(140,150,255,.28);box-shadow:0 6px 24px rgba(0,0,0,.4),0 0 24px rgba(91,108,255,.25);
 display:flex;align-items:center;gap:9px;padding:0 6px 0 14px;backdrop-filter:blur(20px)}
@@ -1045,7 +1088,7 @@ async function tick(){
   let mode,html;
   if(s.recording){mode="rec";d.className="dot";x.innerHTML=`<b>REC ${clock(Date.now()/1000-s.started)}</b> · ${esc(s.name)}`;html=`<button class="stop" onclick="A().stop()">Stop</button>`}
   else if(s.now_event){mode="cal"+s.now_event.uid;d.className="dot cal";x.innerHTML=`<b>${esc(s.now_event.title)}</b> is starting`;
-    html=`<button onclick="A().start_event('${esc(s.now_event.uid)}')">Record</button><button class="x" onclick="A().dismiss_event('${esc(s.now_event.uid)}')">✕</button>`}
+    html=`<button data-uid="${esc(s.now_event.uid)}" onclick="A().start_event(this.dataset.uid)">Record</button><button class="x" data-uid="${esc(s.now_event.uid)}" onclick="A().dismiss_event(this.dataset.uid)">✕</button>`}
   else{mode="busy"+s.transcribing.length;d.className="dot busy";x.innerHTML=`Making notes${s.transcribing.length>1?" ("+s.transcribing.length+")":""}…`;html=`<button onclick="A().show_main()">Open</button>`}
   if(mode!==sig){sig=mode;b.innerHTML=html}
 }
