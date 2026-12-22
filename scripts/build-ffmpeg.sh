@@ -18,7 +18,7 @@ cd "ffmpeg-$VER"
   --enable-parser=aac \
   --enable-bsf=aac_adtstoasc \
   --enable-protocol=file,pipe \
-  --enable-filter=abuffer,abuffersink,aformat,amerge,aresample,anull,pan,volumedetect
+  --enable-filter=abuffer,abuffersink,aformat,amerge,aresample,anull,pan,volumedetect,apad,atrim
 make -j"$(sysctl -n hw.ncpu)"
 cp ffmpeg "$ROOT/build/ffmpeg"
 echo "Linked libraries:"; otool -L "$ROOT/build/ffmpeg"

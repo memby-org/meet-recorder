@@ -235,6 +235,10 @@ def recover_orphans():
         meta = load_meta(p.stem)
         if meta and meta.get("status") in ("recording", "transcribing"):
             audio = REC / f"{p.stem}.m4a"
+            try:
+                finalize_audio(p.stem)
+            except Exception:
+                pass
             if audio.exists() and audio.stat().st_size > 0:
                 update_meta(p.stem, status="stopped", error="App closed before notes were made. Click Transcribe.")
             else:
@@ -519,6 +523,89 @@ def start_tap(fifo, log):
     return p, m.group(1), m.group(2)
 
 
+def stop_ff(procs, tap=None, drain=()):
+    """Finish recordings cleanly.
+    procs: ffmpeg reading a device -> told to finish with 'q'.
+    drain: ffmpeg reading the call-audio pipe -> finishes on its own once the helper closes the pipe."""
+    procs = [p for p in procs if p is not None and p.poll() is None]
+    drain = [p for p in drain if p is not None and p.poll() is None]
+    for p in procs:
+        try:
+            p.stdin.write(b"q")
+            p.stdin.flush()
+        except Exception:
+            pass
+    if tap is not None and tap.poll() is None:
+        tap.terminate()
+        try:
+            tap.wait(timeout=5)
+        except Exception:
+            tap.kill()
+    for p in drain:
+        try:
+            p.wait(timeout=10)
+        except Exception:
+            try:
+                p.stdin.write(b"q")
+                p.stdin.flush()
+            except Exception:
+                pass
+    for p in procs + drain:
+        try:
+            p.wait(timeout=20)
+        except Exception:
+            p.terminate()
+            p.wait()
+
+
+def finalize_audio(mid):
+    """Combine the separate mic and call-audio files into recordings/<id>.m4a (left = you, right = others)."""
+    out = REC / f"{mid}.m4a"
+    mic_f, sys_f = LOGS / f"{mid}.mic.m4a", LOGS / f"{mid}.sys.m4a"
+    if out.exists() and not mic_f.exists():
+        return
+    has_mic = mic_f.exists() and mic_f.stat().st_size > 2000
+    has_sys = sys_f.exists() and sys_f.stat().st_size > 2000
+    if not has_mic and not has_sys:
+        if out.exists():
+            return
+        raise RuntimeError("Nothing was recorded.")
+    dur = (load_meta(mid) or {}).get("duration") or 0
+    end = f",atrim=end={int(dur) + 1}" if dur else ""
+    mono = "aformat=sample_rates=48000:channel_layouts=mono,apad"
+    if has_mic and has_sys:
+        inputs = ["-i", str(mic_f), "-i", str(sys_f)]
+        graph = f"[0:a]{mono}[m];[1:a]{mono}[s];[m][s]amerge=inputs=2{end}[a]"
+    elif has_mic:
+        inputs = ["-i", str(mic_f)]
+        graph = f"[0:a]{mono},pan=stereo|c0=c0|c1=0*c0{end}[a]"
+    else:
+        inputs = ["-i", str(sys_f)]
+        graph = f"[0:a]{mono},pan=stereo|c0=0*c0|c1=c0{end}[a]"
+    if not end:  # unknown length: stop when the inputs end instead of padding forever
+        graph = graph.replace(",apad", "")
+    r = subprocess.run([FFMPEG, "-hide_banner", "-loglevel", "error", "-y", *inputs, "-filter_complex", graph,
+                        "-map", "[a]", "-ar", "16000", "-c:a", "aac", "-b:a", "64k", str(out)],
+                       capture_output=True, text=True)
+    if r.returncode != 0 or not out.exists():
+        raise RuntimeError("Could not combine the recording: " + (r.stderr.strip()[-200:] or "unknown error"))
+    warn = []
+    if not has_mic or loudness(mic_f) < -60:
+        warn.append("Your microphone recorded silence — check Settings → Microphone and that Meet is allowed "
+                    "in System Settings → Privacy & Security → Microphone.")
+    if not has_sys:
+        warn.append("No call audio was recorded — only your microphone.")
+    def secs(f):
+        r = subprocess.run([FFMPEG, "-hide_banner", "-i", str(f), "-f", "null", "-"], capture_output=True, text=True)
+        t = re.findall(r"time=(\d+):(\d+):([\d.]+)", r.stderr)
+        return round(int(t[-1][0]) * 3600 + int(t[-1][1]) * 60 + float(t[-1][2]), 1) if t else None
+    update_meta(mid, warning=" ".join(warn) or None,
+                audio_seconds={"mic": secs(mic_f) if has_mic else 0, "call": secs(sys_f) if has_sys else 0})
+    for f in (mic_f, sys_f):
+        if f.exists():
+            f.unlink()
+
+
 class Recorder:
     def __init__(self):
         self.lock = threading.Lock()
@@ -568,31 +655,36 @@ class Recorder:
                     source = "BlackHole 2ch"  # fallback to the old setup
             if source != "system":
                 sys_in = ["-f", "avfoundation", "-i", f":{source}"]
-            proc = subprocess.Popen([
-                FFMPEG, "-hide_banner", "-loglevel", "error",
-                "-thread_queue_size", "4096", "-f", "avfoundation", "-i", f":{MIC}",
-                *sys_in,
-                "-filter_complex",
-                "[0:a]aformat=sample_rates=48000:channel_layouts=mono[m];"
-                "[1:a]aformat=sample_rates=48000:channel_layouts=mono[s];"
-                "[m][s]amerge=inputs=2[a]",
-                "-map", "[a]", "-ar", "16000", "-c:a", "aac", "-b:a", "64k", str(audio),
-            ], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=log)
+            # Mic and call audio go to two separate files, so one side stalling or failing
+            # never stops the other. They are combined into one stereo file after Stop.
+            mic_f, sys_f = LOGS / f"{mid}.mic.m4a", LOGS / f"{mid}.sys.m4a"
+
+            def ff(inp, out):
+                return subprocess.Popen(
+                    [FFMPEG, "-hide_banner", "-loglevel", "error", "-y", *inp,
+                     "-ac", "1", "-ar", "48000", "-c:a", "aac", "-b:a", "96k", str(out)],
+                    stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=log)
+            mic_p = ff(["-thread_queue_size", "4096", "-f", "avfoundation", "-i", f":{MIC}"], mic_f)
+            sys_p = ff(sys_in, sys_f)
         time.sleep(1.5)
-        if proc.poll() is not None:
-            if tap:
-                tap.terminate()
+        if mic_p.poll() is not None:
+            stop_ff([], tap, drain=[sys_p]) if tap else stop_ff([sys_p])
             if fifo and fifo.exists():
                 fifo.unlink()
             log.close()
             err = (LOGS / f"{mid}.log").read_text(errors="replace").strip()[-400:]
-            return {"ok": False, "error": f"Could not start recording. {err or 'Check audio devices.'}"}
+            return {"ok": False, "error": f"Could not start the microphone. {err or 'Check Settings → Microphone.'}"}
+        sys_ok = sys_p.poll() is None
+        if not sys_ok:
+            stop_ff([], tap)
+            tap = None
         with self.lock:
-            self.proc, self.mid, self.started = proc, mid, time.time()
-            self._log, self._tap, self._fifo = log, tap, fifo
+            self.proc, self.mid, self.started = mic_p, mid, time.time()
+            self._sys, self._log, self._tap, self._fifo = (sys_p if sys_ok else None), log, tap, fifo
         save_meta({"id": mid, "name": name, "started": now.isoformat(timespec="seconds"),
                    "ended": None, "duration": None, "status": "recording", "error": None,
-                   "call_audio": "system" if tap else source})
+                   "call_audio": (("system" if tap else source) if sys_ok else "none"),
+                   "warning": None if sys_ok else "Call audio could not be recorded; only your microphone."})
         self.on_change()
         return {"ok": True, "id": mid}
 
@@ -602,19 +694,10 @@ class Recorder:
             if not proc:
                 return {"ok": False, "error": "Not recording."}
             self.proc = self.mid = self.started = None
-        try:
-            proc.stdin.write(b"q")
-            proc.stdin.flush()
-            proc.wait(timeout=15)
-        except Exception:
-            proc.terminate()
-            proc.wait()
         if self._tap:
-            self._tap.terminate()
-            try:
-                self._tap.wait(timeout=5)
-            except Exception:
-                self._tap.kill()
+            stop_ff([proc], self._tap, drain=[self._sys])
+        else:
+            stop_ff([proc, self._sys])
         if self._fifo and self._fifo.exists():
             self._fifo.unlink()
         self._log.close()
@@ -638,6 +721,7 @@ class Recorder:
     def _process(self, mid):
         audio = REC / f"{mid}.m4a"
         try:
+            finalize_audio(mid)
             if not audio.exists():
                 raise RuntimeError("Recording file is missing.")
             if loudness(audio) < -50:
@@ -916,6 +1000,26 @@ def to_trash(path):
     shutil.move(str(path), dest)
 
 
+def summary_text(md, name=None):
+    """Title + Summary, Decisions and Tasks sections (any language the notes use), ready to paste."""
+    keep = ("summary", "santrauka", "decision", "sprendim", "task", "užduot", "uzduot", "action")
+    parts, cur, take = [], [], False
+    for line in md.splitlines():
+        if line.startswith("## "):
+            if take and cur:
+                parts.append("\n".join(cur).strip())
+            take = any(k in line.lower() for k in keep)
+            cur = [line]
+        elif line.startswith("# ") and not parts and not cur:
+            continue
+        elif take:
+            cur.append(line)
+    if take and cur:
+        parts.append("\n".join(cur).strip())
+    title = name or md_title(md) or "Meeting"
+    return (f"# {title}\n\n" + "\n\n".join(parts)).strip() + "\n"
+
+
 def safe_id(mid):
     mid = str(mid or "")
     if not re.fullmatch(r"[\w .()-]{1,120}", mid) or mid.startswith("."):
@@ -1004,13 +1108,16 @@ class Api:
             update_meta(mid, name=name)
         return {"ok": bool(name)}
 
-    def copy(self, mid):
+    def copy(self, mid, part="all"):
         mid = safe_id(mid)
         md = NOTES / f"{mid}.md"
-        if md.exists():
-            subprocess.run(["pbcopy"], input=md.read_bytes())
-            return {"ok": True}
-        return {"ok": False}
+        if not md.exists():
+            return {"ok": False}
+        text = md.read_text(encoding="utf-8", errors="replace")
+        if part == "summary":
+            text = summary_text(text, (load_meta(mid) or {}).get("name"))
+        subprocess.run(["pbcopy"], input=text.encode("utf-8"))
+        return {"ok": True}
 
     def reveal(self, mid):
         mid = safe_id(mid)
@@ -1369,10 +1476,11 @@ async function loadDoc(){
   const wave=c=>`<div class="wave ${c}"><i></i><i></i><i></i><i></i><i></i></div>`;
   if(m.status==="recording")note=`<div class="note working">${wave("red")}<div><b>Recording…</b><span>Notes appear here after you stop.</span></div></div>`;
   else if(m.status==="transcribing")note=`<div class="note working">${wave("")}<div><b>Making notes…</b><span>Gemini is listening to the recording · about a minute per 10 minutes of audio</span></div></div><div class="skel"><i></i><i></i><i></i><i></i><i></i></div>`;
+  if(m.warning&&m.status==="done")note=`<div class="note" style="border-color:rgba(245,176,67,.35);color:#f5c97a">${esc(m.warning)}</div>`;
   else if(m.status==="failed"||m.status==="stopped")note=`<div class="note"><div class="err" style="margin:0">${esc(m.error||"Not transcribed yet.")}</div>${m.has_audio?`<button class="go" onclick="retry()">Transcribe</button>`:""}</div>`;
   const keep=$("pl")&&$("pl").dataset.mid===sel&&m.audio_url?$("pl"):null;
   $("main").innerHTML=`<div class="doc"><div id="plslot"></div><div class="head"><h1 id="h" contenteditable="true" spellcheck="false" title="Click to rename" onkeydown="if(event.key==='Enter'){event.preventDefault();this.blur()}" onblur="rename(this)">${esc(m.name)}</h1>
-    <div class="actions">${m.html?`<button onclick="copyNotes(this)">Copy</button>`:""}<button onclick="api().reveal(sel)">Finder</button><button class="del" onclick="askDelete(${m.has_audio},${!!m.html})">Delete</button></div></div><div id="delbox"></div>
+    <div class="actions">${m.html?`<button class="go" onclick="copyNotes(this,'summary')">Copy summary &amp; tasks</button><button onclick="copyNotes(this,'all')">Copy all</button>`:""}<button onclick="api().reveal(sel)">Finder</button><button class="del" onclick="askDelete(${m.has_audio},${!!m.html})">Delete</button></div></div><div id="delbox"></div>
     <div class="sub">${when(m.started)}${m.duration?" · "+clock(m.duration):""}${m.model?" · "+esc(m.model):""}</div>${note}<div class="body">${m.html||""}</div></div>`;
   if(keep)$("plslot").replaceWith(keep);
   else if(m.audio_url&&m.status!=="recording")$("plslot").replaceWith(makePlayer(m.audio_url,sel));
@@ -1398,7 +1506,7 @@ async function doDelete(what){const r=await api().delete(sel,what);if(!r.ok){$("
   if(what==="all"){sel=null;lastList="";goHome()}else{lastDoc="";lastList="";tick()}}
 async function retry(){await api().retry(sel);lastDoc="";await tick()}
 async function rename(el){const n=el.textContent.trim();if(n){await api().rename(sel,n);lastDoc="";lastList="";tick()}}
-async function copyNotes(b){await api().copy(sel);b.textContent="Copied";setTimeout(()=>b.textContent="Copy",1500)}
+async function copyNotes(b,part){const t=b.innerHTML;await api().copy(sel,part);b.textContent="Copied ✓";setTimeout(()=>b.innerHTML=t,1500)}
 
 async function tick(){st=await api().status();renderSide();await loadList();if(sel)await loadDoc();else renderHome()}
 let qTimer,n=0;
