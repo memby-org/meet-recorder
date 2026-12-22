@@ -895,6 +895,27 @@ class AudioServer:
         return f"http://127.0.0.1:{self.port}/{self.token}/{quote(mid)}.m4a"
 
 
+def to_trash(path):
+    """Move a file to the macOS Trash (recoverable). Falls back to ~/.Trash."""
+    path = Path(path)
+    if not path.exists():
+        return
+    try:
+        from Foundation import NSFileManager, NSURL
+        ok, _, err = NSFileManager.defaultManager().trashItemAtURL_resultingItemURL_error_(
+            NSURL.fileURLWithPath_(str(path)), None, None)
+        if ok:
+            return
+    except Exception:
+        pass
+    trash = Path.home() / ".Trash"
+    trash.mkdir(exist_ok=True)
+    dest = trash / path.name
+    if dest.exists():
+        dest = trash / f"{path.stem} {datetime.now():%H%M%S}{path.suffix}"
+    shutil.move(str(path), dest)
+
+
 def safe_id(mid):
     mid = str(mid or "")
     if not re.fullmatch(r"[\w .()-]{1,120}", mid) or mid.startswith("."):
@@ -959,6 +980,22 @@ class Api:
     def retry(self, mid):
         mid = safe_id(mid)
         return self._rec.process(mid)
+
+    def delete(self, mid, what="all"):
+        mid = safe_id(mid)
+        s = self._rec.state()
+        if s["id"] == mid or mid in s["transcribing"]:
+            return {"ok": False, "error": "This meeting is still recording or making notes."}
+        try:
+            to_trash(REC / f"{mid}.m4a")
+            if what == "all":
+                for f in (NOTES / f"{mid}.md", meta_path(mid), LOGS / f"{mid}.log"):
+                    to_trash(f)
+            elif load_meta(mid):
+                update_meta(mid, audio_deleted=True)
+        except Exception as e:
+            return {"ok": False, "error": f"Could not delete: {str(e)[:200]}"}
+        return {"ok": True}
 
     def rename(self, mid, name):
         mid = safe_id(mid)
@@ -1131,6 +1168,9 @@ background:rgba(14,15,24,.82);border:1px solid var(--edge2);backdrop-filter:blur
 .fill{position:absolute;inset:0 auto 0 0;width:0;border-radius:9px;background:linear-gradient(90deg,var(--blue),var(--violet))}
 .pt{font-size:12px;color:var(--dim);font-variant-numeric:tabular-nums;min-width:86px;text-align:right}
 .sp{padding:4px 9px;font-size:12px;border-radius:999px}
+.del{color:#ff8a96}.del:hover{border-color:rgba(255,77,94,.45);background:rgba(255,77,94,.1)}
+.delask{margin-top:14px;border-color:rgba(255,77,94,.35);background:rgba(255,77,94,.06)}.delask b{display:block;color:var(--text)}.delask span{font-size:12.5px}.delask .row{display:flex;gap:8px;margin-top:12px}
+.danger{background:rgba(255,77,94,.85);border-color:transparent;color:#fff;font-weight:600}.danger:hover{background:var(--rec)}
 .ts{color:#8f9bff;cursor:pointer;font-variant-numeric:tabular-nums;border-radius:5px;padding:0 2px}.ts:hover{background:rgba(91,108,255,.18);color:#fff}
 .working{display:flex;gap:16px;align-items:center}.working b{display:block;color:var(--text);font-weight:600}.working span{font-size:12.5px}
 .wave{display:flex;gap:4px;align-items:center;height:30px}.wave i{display:block;width:4px;height:8px;border-radius:4px;background:linear-gradient(180deg,var(--blue),var(--violet));animation:wv 1s ease-in-out infinite}
@@ -1332,7 +1372,7 @@ async function loadDoc(){
   else if(m.status==="failed"||m.status==="stopped")note=`<div class="note"><div class="err" style="margin:0">${esc(m.error||"Not transcribed yet.")}</div>${m.has_audio?`<button class="go" onclick="retry()">Transcribe</button>`:""}</div>`;
   const keep=$("pl")&&$("pl").dataset.mid===sel&&m.audio_url?$("pl"):null;
   $("main").innerHTML=`<div class="doc"><div id="plslot"></div><div class="head"><h1 id="h" contenteditable="true" spellcheck="false" title="Click to rename" onkeydown="if(event.key==='Enter'){event.preventDefault();this.blur()}" onblur="rename(this)">${esc(m.name)}</h1>
-    <div class="actions">${m.html?`<button onclick="copyNotes(this)">Copy</button>`:""}<button onclick="api().reveal(sel)">Finder</button></div></div>
+    <div class="actions">${m.html?`<button onclick="copyNotes(this)">Copy</button>`:""}<button onclick="api().reveal(sel)">Finder</button><button class="del" onclick="askDelete(${m.has_audio},${!!m.html})">Delete</button></div></div><div id="delbox"></div>
     <div class="sub">${when(m.started)}${m.duration?" · "+clock(m.duration):""}${m.model?" · "+esc(m.model):""}</div>${note}<div class="body">${m.html||""}</div></div>`;
   if(keep)$("plslot").replaceWith(keep);
   else if(m.audio_url&&m.status!=="recording")$("plslot").replaceWith(makePlayer(m.audio_url,sel));
@@ -1351,6 +1391,11 @@ function makePlayer(url,mid){
   return d}
 document.addEventListener("click",e=>{const t=e.target.closest(".ts");const a=$("au");if(t&&a){a.currentTime=+t.dataset.t;a.play()}});
 document.addEventListener("keydown",e=>{const a=$("au");if(e.code==="Space"&&a&&!["INPUT","TEXTAREA"].includes(document.activeElement.tagName)&&!document.activeElement.isContentEditable){e.preventDefault();a.paused?a.play():a.pause()}});
+function askDelete(audio,notes){$("delbox").innerHTML=`<div class="note delask"><b>Delete this meeting?</b><span>Files go to the Trash, so you can still restore them from there.</span>
+  <div class="row">${notes&&audio?`<button onclick="doDelete('audio')">Only the recording</button>`:""}<button class="danger" onclick="doDelete('all')">${audio&&notes?"Recording and notes":"Delete"}</button><button onclick="$('delbox').innerHTML=''">Cancel</button></div></div>`}
+async function doDelete(what){const r=await api().delete(sel,what);if(!r.ok){$("delbox").innerHTML=`<div class="note"><div class="err" style="margin:0">${esc(r.error)}</div></div>`;return}
+  const p=$("pl");if(p){const a=p.querySelector("audio");if(a)a.pause();p.remove()}
+  if(what==="all"){sel=null;lastList="";goHome()}else{lastDoc="";lastList="";tick()}}
 async function retry(){await api().retry(sel);lastDoc="";await tick()}
 async function rename(el){const n=el.textContent.trim();if(n){await api().rename(sel,n);lastDoc="";lastList="";tick()}}
 async function copyNotes(b){await api().copy(sel);b.textContent="Copied";setTimeout(()=>b.textContent="Copy",1500)}
