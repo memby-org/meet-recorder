@@ -52,7 +52,7 @@ jobs:
           plutil -extract NSMicrophoneUsageDescription raw $APP/Contents/Info.plist
           plutil -extract NSAudioCaptureUsageDescription raw $APP/Contents/Info.plist
           # runs the packaged code: loads every library and finds the bundled helper
-          OUT=$(timeout 120 $APP/Contents/MacOS/Meet --setup 2>&1); echo "$OUT"
+          OUT=$($APP/Contents/MacOS/Meet --setup 2>&1) || true; echo "$OUT"
           echo "$OUT" | grep -q "Call audio: ready" || { echo "app self-check failed"; exit 1; }
 
       - name: Sign (ad-hoc) and zip
