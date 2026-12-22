@@ -250,6 +250,46 @@ def snippet(text):
     return m.group(2).strip() if m else ""
 
 
+FOLDER_COLORS = ["#5b6cff", "#ff8ad8", "#5ad1ff", "#ffb35a", "#5ee0a0", "#b56cff", "#ff6b6b", "#ffd166"]
+
+
+def folders_path():
+    return OUT / ".folders.json"
+
+
+def load_folders():
+    try:
+        return json.loads(folders_path().read_text(encoding="utf-8"))
+    except Exception:
+        return []
+
+
+def save_folders(folders):
+    p = folders_path()
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(folders, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(p)
+
+
+def norm_name(name):
+    return re.sub(r"\s+", " ", re.sub(r"[^\w ]+", " ", (name or "").lower())).strip()
+
+
+def auto_folder(name):
+    """Folder of the most recent earlier meeting with the same name, if it was filed."""
+    want = norm_name(name)
+    if not want:
+        return None
+    ids = {f["id"] for f in load_folders()}
+    best = None
+    for p in NOTES.glob("*.json"):
+        meta = load_meta(p.stem) or {}
+        if meta.get("folder") in ids and norm_name(meta.get("name")) == want:
+            if best is None or (meta.get("started") or "") > (best.get("started") or ""):
+                best = meta
+    return best["folder"] if best else None
+
+
 def list_meetings(q=""):
     q = q.strip().lower()
     out = []
@@ -636,6 +676,7 @@ class Recorder:
             ensure_dirs()
             now = datetime.now()
             name = name.strip() or f"Meeting {now:%H:%M}"
+            folder = auto_folder(name)
             mid = f"{now:%Y-%m-%d_%H%M%S}_{slug(name)}"
             audio = REC / f"{mid}.m4a"
             log = open(LOGS / f"{mid}.log", "wb")
@@ -688,7 +729,7 @@ class Recorder:
             self._sys, self._log, self._tap, self._fifo = (sys_p if sys_ok else None), log, tap, fifo
         save_meta({"id": mid, "name": name, "started": now.isoformat(timespec="seconds"),
                    "ended": None, "duration": None, "status": "recording", "error": None,
-                   "call_audio": (("system" if tap else source) if sys_ok else "none"),
+                   "folder": folder, "call_audio": (("system" if tap else source) if sys_ok else "none"),
                    "warning": None if sys_ok else "Call audio could not be recorded; only your microphone."})
         self.on_change()
         return {"ok": True, "id": mid}
@@ -1028,6 +1069,20 @@ def summary_text(md, name=None):
     return (f"# {title}\n\n" + "\n\n".join(parts)).strip() + "\n"
 
 
+def clipboard(text):
+    """Copy text as UTF-8. pbcopy alone guesses Mac Roman inside a GUI app (no LANG), mangling ą/ė/š."""
+    try:
+        from AppKit import NSPasteboard, NSPasteboardTypeString
+        pb = NSPasteboard.generalPasteboard()
+        pb.clearContents()
+        if pb.setString_forType_(text, NSPasteboardTypeString):
+            return
+    except Exception:
+        pass
+    env = {**os.environ, "LANG": "en_US.UTF-8", "LC_ALL": "en_US.UTF-8", "LC_CTYPE": "UTF-8"}
+    subprocess.run(["pbcopy"], input=text.encode("utf-8"), env=env)
+
+
 def safe_id(mid):
     mid = str(mid or "")
     if not re.fullmatch(r"[\w .()-]{1,120}", mid) or mid.startswith("."):
@@ -1072,6 +1127,45 @@ class Api:
 
     def list(self, q=""):
         return list_meetings(q or "")
+
+    def folders(self):
+        return load_folders()
+
+    def create_folder(self, name):
+        name = (name or "").strip()[:60]
+        if not name:
+            return {"ok": False, "error": "Give the folder a name."}
+        fs = load_folders()
+        if any(f["name"].lower() == name.lower() for f in fs):
+            return {"ok": False, "error": "A folder with this name already exists."}
+        import secrets
+        f = {"id": secrets.token_hex(4), "name": name, "color": FOLDER_COLORS[len(fs) % len(FOLDER_COLORS)]}
+        save_folders(fs + [f])
+        return {"ok": True, "folder": f}
+
+    def rename_folder(self, fid, name):
+        name = (name or "").strip()[:60]
+        fs = load_folders()
+        for f in fs:
+            if f["id"] == fid and name:
+                f["name"] = name
+        save_folders(fs)
+        return {"ok": bool(name)}
+
+    def delete_folder(self, fid):
+        save_folders([f for f in load_folders() if f["id"] != fid])
+        for p in NOTES.glob("*.json"):
+            meta = load_meta(p.stem)
+            if meta and meta.get("folder") == fid:
+                update_meta(p.stem, folder=None)
+        return {"ok": True}
+
+    def move(self, mid, fid=None):
+        mid = safe_id(mid)
+        if fid and fid not in {f["id"] for f in load_folders()}:
+            return {"ok": False, "error": "Folder not found."}
+        update_meta(mid, folder=fid or None)
+        return {"ok": True}
 
     def get(self, mid):
         mid = safe_id(mid)
@@ -1124,7 +1218,7 @@ class Api:
         text = md.read_text(encoding="utf-8", errors="replace")
         if part == "summary":
             text = summary_text(text, (load_meta(mid) or {}).get("name"))
-        subprocess.run(["pbcopy"], input=text.encode("utf-8"))
+        clipboard(text)
         return {"ok": True}
 
     def reveal(self, mid):
@@ -1270,6 +1364,20 @@ input::placeholder{color:var(--muted)}input:focus{border-color:var(--edge2);box-
 .search{padding:0 12px 6px;display:flex;gap:8px;align-items:center}.search input{flex:1;min-width:0}
 .list{overflow:auto;flex:1;padding:4px 8px 14px}
 .grp{padding:12px 10px 4px;font-size:11px;color:var(--muted);font-weight:500}
+.fold{display:flex;align-items:center;gap:8px;padding:7px 10px;margin-top:4px;border-radius:10px;color:var(--text);font-weight:600;font-size:13px;-webkit-user-select:none}
+.fold:hover{background:rgba(255,255,255,.04)}.fold.drop{background:rgba(91,108,255,.18);box-shadow:inset 0 0 0 1px var(--edge2)}
+.fold .ch{color:var(--muted);font-size:9px;width:10px;transition:transform .15s}.fold.shut .ch{transform:rotate(-90deg)}
+.fold .fi{width:13px;height:13px;border-radius:4px;flex-shrink:0}.fold .fn{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.fold .n{color:var(--muted);font-weight:500;font-size:11.5px}.fold .fa{display:none;gap:2px}.fold:hover .fa{display:flex}.fold:hover .n{display:none}
+.fa span{padding:0 5px;border-radius:6px;color:var(--muted);font-weight:500;font-size:12px}.fa span:hover{color:var(--text);background:rgba(255,255,255,.08)}
+.fa .sure{color:#ff8a96}
+.fitems{padding-left:14px}.fitems.shut{display:none}
+.fold input{padding:3px 8px;font-size:12.5px;border-radius:8px}
+.newf{color:var(--muted);padding:8px 10px;font-size:12.5px}.newf:hover{color:var(--text)}
+.item.dragging{opacity:.4}
+.fmenu{position:absolute;right:0;top:42px;z-index:20;background:rgba(16,17,28,.98);border:1px solid var(--edge2);border-radius:14px;padding:6px;min-width:220px;box-shadow:0 20px 50px rgba(0,0,0,.5)}
+.fmenu div{padding:8px 10px;border-radius:9px;display:flex;gap:9px;align-items:center;font-size:13px;color:var(--dim)}.fmenu div:hover{background:rgba(255,255,255,.06);color:var(--text)}
+.fmenu .cur{color:var(--text)}.fmenu .cur:after{content:"✓";margin-left:auto;color:#8f9bff}.fmenu .sep{height:1px;padding:0;margin:4px;background:var(--edge)}
 .item{padding:7px 10px;border-radius:10px;display:flex;align-items:center;gap:8px;color:var(--dim)}
 .item:hover{background:rgba(255,255,255,.04);color:var(--text)}.item.sel{background:var(--glass2);color:var(--text);box-shadow:inset 0 0 0 1px var(--edge)}
 .item .t{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -1388,12 +1496,50 @@ function renderSide(){
 }
 function group(iso){const d=new Date(iso),n=new Date();const day=x=>new Date(x.getFullYear(),x.getMonth(),x.getDate());const diff=(day(n)-day(d))/864e5;
   return diff<1?"Today":diff<2?"Yesterday":diff<7?"This week":diff<31?"This month":"Earlier"}
-async function loadList(){
-  const items=await api().list($("q").value);const sig=JSON.stringify(items)+sel;if(sig===lastList)return;lastList=sig;
-  let g="",h="";for(const m of items){const gg=group(m.started);if(gg!==g){g=gg;h+=`<div class="grp">${g}</div>`}
-    h+=`<div class="item ${m.id===sel?"sel":""}" data-id="${esc(m.id)}" onclick="pick(this.dataset.id)" title="${esc(m.snippet)}">${m.status!=="done"?`<span class="sd s-${m.status}"></span>`:""}<span class="t">${esc(m.name)}</span><span class="d">${hm(m.started)}</span></div>`}
-  $("list").innerHTML=h||`<div class="grp">No meetings yet</div>`;
+let folders=[];let shut={};try{shut=JSON.parse(localStorage.getItem("meet.shut")||"{}")}catch(e){}
+const saveShut=()=>{try{localStorage.setItem("meet.shut",JSON.stringify(shut))}catch(e){}};
+const when2=iso=>{const d=new Date(iso),t=new Date();return d.toDateString()===t.toDateString()?hm(iso):iso.slice(5,10)};
+function itemHtml(m,showFolder){const f=showFolder&&folders.find(x=>x.id===m.folder);
+  return `<div class="item ${m.id===sel?"sel":""}" draggable="true" data-id="${esc(m.id)}" onclick="pick(this.dataset.id)" title="${esc(m.snippet)}">${m.status!=="done"?`<span class="sd s-${m.status}"></span>`:""}<span class="t">${esc(m.name)}</span>${f?`<span class="d" style="color:${esc(f.color)}">${esc(f.name)}</span>`:""}<span class="d">${when2(m.started)}</span></div>`}
+async function loadList(force){
+  const q=$("q").value.trim();const [items,fs]=await Promise.all([api().list(q),api().folders()]);
+  const sig=JSON.stringify([items,fs,sel,shut]);if(sig===lastList&&!force)return;lastList=sig;folders=fs;
+  if(document.querySelector(".fold input"))return; // don't wipe a name being typed
+  let h="";
+  if(q){h=items.map(m=>itemHtml(m,true)).join("")||`<div class="grp">Nothing found</div>`}
+  else{const ids=new Set(fs.map(f=>f.id));const groups=[{id:"",name:"Inbox",color:"rgba(255,255,255,.22)"},...[...fs].sort((a,b)=>a.name.localeCompare(b.name))];
+    for(const f of groups){const its=items.filter(m=>(f.id?m.folder===f.id:!ids.has(m.folder)));
+      if(!f.id&&!its.length&&fs.length)continue;
+      const closed=!!shut[f.id||"inbox"];
+      h+=`<div class="fold ${closed?"shut":""}" data-fid="${esc(f.id)}" onclick="toggleFold(this)" ondragover="event.preventDefault();this.classList.add('drop')" ondragleave="this.classList.remove('drop')" ondrop="dropOn(event,this)">
+        <span class="ch">▼</span><span class="fi" style="background:${esc(f.color)}"></span><span class="fn">${esc(f.name)}</span><span class="n">${its.length}</span>
+        ${f.id?`<span class="fa"><span title="Rename" onclick="event.stopPropagation();renameFold(this)">✎</span><span title="Delete folder" onclick="event.stopPropagation();delFold(this)">✕</span></span>`:""}</div>
+        <div class="fitems ${closed?"shut":""}">${its.map(m=>itemHtml(m,false)).join("")||`<div class="grp" style="padding-left:12px">Empty — drag meetings here</div>`}</div>`}
+    h+=`<div class="newf" onclick="newFold(this)">＋ New folder</div>`;
+    if(!items.length&&!fs.length)h=`<div class="grp">No meetings yet</div>`+h}
+  $("list").innerHTML=h;
+  document.querySelectorAll(".item[draggable]").forEach(el=>{el.ondragstart=e=>{e.dataTransfer.setData("text/plain",el.dataset.id);el.classList.add("dragging")};el.ondragend=()=>el.classList.remove("dragging")});
 }
+function toggleFold(el){const k=el.dataset.fid||"inbox";shut[k]=!shut[k];saveShut();lastList="";loadList(true)}
+async function dropOn(e,el){e.preventDefault();el.classList.remove("drop");const mid=e.dataTransfer.getData("text/plain");if(!mid)return;
+  await api().move(mid,el.dataset.fid||null);lastList="";lastDoc="";loadList(true);if(sel===mid)loadDoc()}
+function nameInput(el,val,done){el.innerHTML=`<span class="ch"></span><input value="${esc(val)}" placeholder="Folder name">`;const i=el.querySelector("input");el.onclick=null;
+  i.onclick=e=>e.stopPropagation();i.focus();i.select();let fin=false;const go=async ok=>{if(fin)return;fin=true;const v=i.value.trim();i.onblur=null;i.remove();if(ok&&v)await done(v);lastList="";loadList(true)};
+  i.onkeydown=e=>{if(e.key==="Enter")go(true);if(e.key==="Escape")go(false)};i.onblur=()=>go(true)}
+function newFold(el){el.className="fold";nameInput(el,"",async n=>{const r=await api().create_folder(n);if(!r.ok)alertBox(r.error)})}
+function renameFold(b){const el=b.closest(".fold");nameInput(el,el.querySelector(".fn").textContent,n=>api().rename_folder(el.dataset.fid,n))}
+async function delFold(b){if(!b.classList.contains("sure")){b.classList.add("sure");b.textContent="Delete?";setTimeout(()=>{b.classList.remove("sure");b.textContent="✕"},2500);return}
+  await api().delete_folder(b.closest(".fold").dataset.fid);lastList="";lastDoc="";loadList(true);if(sel)loadDoc()}
+async function folderMenu(btn){const old=document.querySelector(".fmenu");if(old){old.remove();return}
+  const m=await api().get(sel);const fs=await api().folders();const cur=m.folder||"";
+  const d=document.createElement("div");d.className="fmenu";
+  d.innerHTML=[{id:"",name:"Inbox",color:"rgba(255,255,255,.22)"},...fs].map(f=>`<div class="${f.id===cur?"cur":""}" data-fid="${esc(f.id)}"><span class="fi" style="width:12px;height:12px;border-radius:4px;background:${esc(f.color)}"></span>${esc(f.name)}</div>`).join("")+`<div class="sep"></div><div data-new="1">＋ New folder…</div>`;
+  btn.parentElement.style.position="relative";btn.parentElement.appendChild(d);
+  d.onclick=async e=>{const it=e.target.closest("div[data-fid],div[data-new]");if(!it)return;e.stopPropagation();
+    if(it.dataset.new){it.innerHTML=`<input placeholder="Folder name" style="padding:4px 8px">`;const i=it.querySelector("input");i.focus();i.onclick=x=>x.stopPropagation();
+      i.onkeydown=async x=>{if(x.key==="Enter"&&i.value.trim()){const r=await api().create_folder(i.value.trim());if(r.ok){await api().move(sel,r.folder.id)}d.remove();lastList="";lastDoc="";loadList(true);loadDoc()}};return}
+    await api().move(sel,it.dataset.fid||null);d.remove();lastList="";lastDoc="";loadList(true);loadDoc()}}
+document.addEventListener("click",e=>{const m=document.querySelector(".fmenu");if(m&&!e.target.closest(".fmenu")&&!e.target.closest(".fbtn"))m.remove()});
 function pick(id){view="home";document.querySelector(".gear").classList.remove("on");sel=id;lastList="";lastDoc="";homeSig="";loadList();loadDoc()}
 function goHome(focus){setTimeout(()=>{if(focus&&$("name"))$("name").focus()},60);sel=null;view="home";document.querySelector(".gear").classList.remove("on");lastList="";homeSig="";loadList();renderHome()}
 let view="home",setData=null;
@@ -1488,7 +1634,7 @@ async function loadDoc(){
   else if(m.status==="failed"||m.status==="stopped")note=`<div class="note"><div class="err" style="margin:0">${esc(m.error||"Not transcribed yet.")}</div>${m.has_audio?`<button class="go" onclick="retry()">Transcribe</button>`:""}</div>`;
   const keep=$("pl")&&$("pl").dataset.mid===sel&&m.audio_url?$("pl"):null;
   $("main").innerHTML=`<div class="doc"><div id="plslot"></div><div class="head"><h1 id="h" contenteditable="true" spellcheck="false" title="Click to rename" onkeydown="if(event.key==='Enter'){event.preventDefault();this.blur()}" onblur="rename(this)">${esc(m.name)}</h1>
-    <div class="actions">${m.html?`<button class="go" onclick="copyNotes(this,'summary')">Copy summary &amp; tasks</button><button onclick="copyNotes(this,'all')">Copy all</button>`:""}<button onclick="api().reveal(sel)">Finder</button><button class="del" onclick="askDelete(${m.has_audio},${!!m.html})">Delete</button></div></div><div id="delbox"></div>
+    <div class="actions">${m.html?`<button class="go" onclick="copyNotes(this,'summary')">Copy summary &amp; tasks</button><button onclick="copyNotes(this,'all')">Copy all</button>`:""}<button class="fbtn" onclick="folderMenu(this)">📁 ${esc((folders.find(f=>f.id===m.folder)||{name:"Inbox"}).name)} ▾</button><button onclick="api().reveal(sel)">Finder</button><button class="del" onclick="askDelete(${m.has_audio},${!!m.html})">Delete</button></div></div><div id="delbox"></div>
     <div class="sub">${when(m.started)}${m.duration?" · "+clock(m.duration):""}${m.model?" · "+esc(m.model):""}</div>${note}<div class="body">${m.html||""}</div></div>`;
   if(keep)$("plslot").replaceWith(keep);
   else if(m.audio_url&&m.status!=="recording")$("plslot").replaceWith(makePlayer(m.audio_url,sel));
