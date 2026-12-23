@@ -745,18 +745,33 @@ class Recorder:
             if not proc:
                 return {"ok": False, "error": "Not recording."}
             self.proc = self.mid = self.started = None
-        if self._tap:
-            stop_ff([proc], self._tap, drain=[self._sys])
-        else:
-            stop_ff([proc, self._sys])
-        if self._fifo and self._fifo.exists():
-            self._fifo.unlink()
-        self._log.close()
-        update_meta(mid, ended=datetime.now().isoformat(timespec="seconds"),
-                    duration=int(time.time() - started), status="stopped")
+            sys_p, tap, fifo, log = self._sys, self._tap, self._fifo, self._log
+            if transcribe_after:
+                self.transcribing.add(mid)  # shows "Making notes…" right away
+        ended, duration = datetime.now().isoformat(timespec="seconds"), int(time.time() - started)
+
+        def finish():
+            # Finalizing the files can take a few seconds; done here so Stop responds instantly.
+            if tap:
+                stop_ff([proc], tap, drain=[sys_p])
+            else:
+                stop_ff([proc, sys_p])
+            if fifo and fifo.exists():
+                fifo.unlink()
+            log.close()
+            update_meta(mid, ended=ended, duration=duration, status="stopped")
+            if transcribe_after:
+                with self.lock:
+                    self.transcribing.discard(mid)
+                self.process(mid)
+            self.on_change()
+
         if transcribe_after:
-            self.process(mid)
-        self.on_change()
+            update_meta(mid, status="transcribing", ended=ended, duration=duration)
+            threading.Thread(target=finish, daemon=True).start()
+            self.on_change()
+        else:
+            finish()  # app is closing: finish the files before it quits
         return {"ok": True, "id": mid}
 
     def process(self, mid):
@@ -1722,7 +1737,8 @@ function renderHome(){
 async function startRec(){const b=$("go");b.disabled=true;b.textContent="Starting…";const r=await api().start($("name").value);
   if(!r.ok){b.disabled=false;b.textContent="Record";$("err").textContent=r.error;return}homeSig="";await tick()}
 async function recEvent(uid){const r=await api().start_event(uid);if(!r.ok){$("err").textContent=r.error;return}goHome();await tick()}
-async function stopRec(){const id=st.id;await api().stop();await tick();if(id)pick(id)}
+async function stopRec(){const b=document.querySelector(".stopb");if(b){if(b.disabled)return;b.disabled=true;b.textContent="Saving…"}
+  const id=st.id;await api().stop();await tick();if(id)pick(id)}
 async function saveCal(off){const r=await api().set_calendar(off?"":$("ics").value);if(!r.ok&&!off){$("calerr").textContent=r.error;return}
   showCalForm=false;cal=await api().calendar();homeSig="";renderHome()}
 
@@ -1793,7 +1809,7 @@ let sig="";const A=()=>window.pywebview.api;
 async function tick(){
   const s=await A().status(),d=document.getElementById("d"),x=document.getElementById("x"),b=document.getElementById("btns");
   let mode,html;
-  if(s.recording){mode="rec";d.className="dot";x.innerHTML=`<b>REC ${clock(Date.now()/1000-s.started)}</b> · ${esc(s.name)}`;html=`<button class="stop" onclick="A().stop()">Stop</button>`}
+  if(s.recording){mode="rec";d.className="dot";x.innerHTML=`<b>REC ${clock(Date.now()/1000-s.started)}</b> · ${esc(s.name)}`;html=`<button class="stop" onclick="this.disabled=true;this.textContent='Saving…';A().stop()">Stop</button>`}
   else if(s.now_event){mode="cal"+s.now_event.uid;d.className="dot cal";x.innerHTML=`<b>${esc(s.now_event.title)}</b> is starting`;
     html=`<button data-uid="${esc(s.now_event.uid)}" onclick="A().start_event(this.dataset.uid)">Record</button><button class="x" data-uid="${esc(s.now_event.uid)}" onclick="A().dismiss_event(this.dataset.uid)">✕</button>`}
   else{mode="busy"+s.transcribing.length;d.className="dot busy";x.innerHTML=`Making notes${s.transcribing.length>1?" ("+s.transcribing.length+")":""}…`;html=`<button onclick="A().show_main()">Open</button>`}
