@@ -1065,24 +1065,50 @@ def to_trash(path):
     shutil.move(str(path), dest)
 
 
-def summary_text(md, name=None):
-    """Title + Summary, Decisions and Tasks sections (any language the notes use), ready to paste."""
-    keep = ("summary", "santrauka", "decision", "sprendim", "task", "užduot", "uzduot", "action")
-    parts, cur, take = [], [], False
+SECTION_KEYS = [
+    ("summary", "Summary", ("summary", "santrauka")),
+    ("decisions", "Decisions", ("decision", "sprendim")),
+    ("tasks", "Tasks", ("task", "užduot", "uzduot", "action")),
+    ("points", "Key points", ("key discussion", "discussion", "diskusij", "punkt")),
+    ("questions", "Open questions", ("question", "klausim")),
+    ("transcript", "Transcript", ("transcript", "transkrip")),
+]
+
+
+def section_key(heading):
+    h = heading.lower()
+    for key, _, words in SECTION_KEYS:
+        if any(w in h for w in words):
+            return key
+    return None
+
+
+def split_sections(md):
+    """[(key, text)] for each '## ' section of the notes."""
+    out, cur, key = [], [], None
     for line in md.splitlines():
         if line.startswith("## "):
-            if take and cur:
-                parts.append("\n".join(cur).strip())
-            take = any(k in line.lower() for k in keep)
-            cur = [line]
-        elif line.startswith("# ") and not parts and not cur:
+            if cur:
+                out.append((key, "\n".join(cur).strip()))
+            key, cur = section_key(line), [line]
+        elif line.startswith("# ") and not out and not cur:
             continue
-        elif take:
+        elif cur:
             cur.append(line)
-    if take and cur:
-        parts.append("\n".join(cur).strip())
+    if cur:
+        out.append((key, "\n".join(cur).strip()))
+    return out
+
+
+def sections_text(md, keys, name=None):
+    parts = [t for k, t in split_sections(md) if k in keys]
     title = name or md_title(md) or "Meeting"
     return (f"# {title}\n\n" + "\n\n".join(parts)).strip() + "\n"
+
+
+def summary_text(md, name=None):
+    """Title + Summary, Decisions and Tasks (any language the notes use), ready to paste."""
+    return sections_text(md, {"summary", "decisions", "tasks"}, name)
 
 
 def clipboard(text):
@@ -1196,7 +1222,9 @@ class Api:
                 self._audio = AudioServer()
             except Exception:
                 pass
+        present = [k for k, _ in split_sections(text) if k]
         return {**meta, "html": render_md(text) if text else "", "has_audio": has_audio,
+                "sections": [{"key": k, "label": lbl} for k, lbl, _ in SECTION_KEYS if k in present],
                 "audio_url": self._audio.url(mid) if (has_audio and self._audio) else None}
 
     def retry(self, mid, force=False):
@@ -1235,6 +1263,8 @@ class Api:
         text = md.read_text(encoding="utf-8", errors="replace")
         if part == "summary":
             text = summary_text(text, (load_meta(mid) or {}).get("name"))
+        elif isinstance(part, list):
+            text = sections_text(text, set(part), (load_meta(mid) or {}).get("name"))
         clipboard(text)
         return {"ok": True}
 
@@ -1638,6 +1668,19 @@ async function loadModels(){const list=await api().models();const dl=$("models")
   h.textContent=list.length?`Available: ${list.slice(0,6).join(", ")}${list.length>6?"…":""}. Pro models: more accurate, slower, cost more.`:"Couldn't load the model list (check the API key).";
   if(list.length&&!list.includes($("s_model").value))h.innerHTML=`<span style="color:#ff8a96">“${esc($("s_model").value)}” isn't available for your key.</span> `+esc(h.textContent)}
 async function renameLive(el){const n=el.textContent.trim();if(n&&st.id&&n!==st.name){await api().rename(st.id,n);lastList="";loadList(true)}}
+let copyPick=null;try{copyPick=JSON.parse(localStorage.getItem("meet.copy")||"null")}catch(e){}
+async function copyMenu(btn){const old=document.querySelector(".cmenu");if(old){old.remove();return}
+  const m=await api().get(sel);const secs=m.sections||[];const on=k=>copyPick?copyPick.includes(k):k!=="transcript";
+  const d=document.createElement("div");d.className="fmenu cmenu";
+  d.innerHTML=secs.map(x=>`<label style="display:flex;gap:10px;align-items:center;padding:8px 10px;border-radius:9px;font-size:13px;color:var(--text);cursor:pointer"><input type="checkbox" value="${esc(x.key)}" ${on(x.key)?"checked":""} style="width:auto;accent-color:#5b6cff">${esc(x.label)}</label>`).join("")
+    +`<div class="sep"></div><div style="gap:8px;padding:6px"><button class="go" style="flex:1" id="cpsel">Copy selected</button><button id="cpall">Everything</button></div>`;
+  btn.parentElement.style.position="relative";btn.parentElement.appendChild(d);
+  d.onclick=e=>e.stopPropagation();
+  const done=t=>{btn.textContent=t;setTimeout(()=>btn.textContent="Copy ▾",1500);d.remove()};
+  d.querySelector("#cpsel").onclick=async()=>{const keys=[...d.querySelectorAll("input:checked")].map(i=>i.value);if(!keys.length)return;
+    copyPick=keys;try{localStorage.setItem("meet.copy",JSON.stringify(keys))}catch(e){};await api().copy(sel,keys);done("Copied ✓")};
+  d.querySelector("#cpall").onclick=async()=>{await api().copy(sel,"all");done("Copied ✓")}}
+document.addEventListener("click",e=>{const m=document.querySelector(".cmenu");if(m&&!e.target.closest(".cmenu")&&!e.target.closest(".cbtn"))m.remove()});
 function showRow(id){const r=$(id);r.style.display="flex";r.querySelector("input").focus()}
 async function disconnectCal(){await api().set_calendar("");cal=await api().calendar();homeSig="";openSettings()}
 async function testKey(){const m=$("s_keymsg");m.className="hint";m.textContent="Testing…";const r=await api().test_key($("s_key").value);m.className=r.ok?"ok":"err";m.textContent=r.ok?r.msg:r.error}
@@ -1694,7 +1737,7 @@ async function loadDoc(){
   else if(m.status==="failed"||m.status==="stopped")note=`<div class="note"><div class="err" style="margin:0">${esc(m.error||"Not transcribed yet.")}</div>${m.has_audio?`<button class="go" onclick="retry()">Transcribe</button>${/no audio|silent/i.test(m.error||"")?`<button style="margin-left:8px" onclick="retry(true)">Make notes anyway</button>`:""}`:""}</div>`;
   const keep=$("pl")&&$("pl").dataset.mid===sel&&m.audio_url?$("pl"):null;
   $("main").innerHTML=`<div class="doc"><div id="plslot"></div><div class="head"><h1 id="h" contenteditable="true" spellcheck="false" title="Click to rename" onkeydown="if(event.key==='Enter'){event.preventDefault();this.blur()}" onblur="rename(this)">${esc(m.name)}</h1>
-    <div class="actions">${m.html?`<button class="go" onclick="copyNotes(this,'summary')">Copy summary &amp; tasks</button><button onclick="copyNotes(this,'all')">Copy all</button>`:""}<button class="fbtn" onclick="folderMenu(this)">📁 ${esc((folders.find(f=>f.id===m.folder)||{name:"Inbox"}).name)} ▾</button><button onclick="api().reveal(sel)">Finder</button><button class="del" onclick="askDelete(${m.has_audio},${!!m.html})">Delete</button></div></div><div id="delbox"></div>
+    <div class="actions">${m.html?`<button class="go" onclick="copyNotes(this,'summary')">Copy summary &amp; tasks</button><button class="cbtn" onclick="copyMenu(this)">Copy ▾</button>`:""}<button class="fbtn" onclick="folderMenu(this)">📁 ${esc((folders.find(f=>f.id===m.folder)||{name:"Inbox"}).name)} ▾</button><button onclick="api().reveal(sel)">Finder</button><button class="del" onclick="askDelete(${m.has_audio},${!!m.html})">Delete</button></div></div><div id="delbox"></div>
     <div class="sub">${when(m.started)}${m.duration?" · "+clock(m.duration):""}${m.model?" · "+esc(m.model):""}</div>${note}<div class="body">${m.html||""}</div></div>`;
   if(keep)$("plslot").replaceWith(keep);
   else if(m.audio_url&&m.status!=="recording")$("plslot").replaceWith(makePlayer(m.audio_url,sel));
@@ -1842,7 +1885,7 @@ def run_app():
     api = Api(rec, cal)
 
     main = webview.create_window("Meet", html=MAIN_HTML, js_api=api, width=1120, height=740,
-                                 min_size=(780, 520), background_color="#05060a")
+                                 min_size=(780, 520), background_color="#05060a", text_select=True)
     x, y = 900, 40
     try:
         x = webview.screens[0].width - 380

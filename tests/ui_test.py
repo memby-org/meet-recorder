@@ -171,6 +171,17 @@ with sync_playwright() as p:
     clip = (TMP / "clipboard").read_text()
     check("Tasks" in clip and "Transcript" not in clip, "Copy summary & tasks copies only summary/decisions/tasks")
     check("Įjungti" in clip, "copied text keeps Lithuanian letters (UTF-8)")
+    page.click(".cbtn")
+    page.wait_for_selector(".cmenu input", timeout=5000)
+    for box in page.query_selector_all(".cmenu input"):
+        if box.get_attribute("value") in ("tasks", "transcript"):
+            box.check()
+        else:
+            box.uncheck()
+    page.click("#cpsel")
+    time.sleep(0.5)
+    clip = (TMP / "clipboard").read_text()
+    check("Tasks" in clip and "Transcript" in clip and "Summary" not in clip, "Copy ▾ copies exactly the chosen sections")
 
     print("Folders")
     page.click(".newf")
