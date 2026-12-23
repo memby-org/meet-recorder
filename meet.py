@@ -83,8 +83,11 @@ def get_key():
 
 def set_key(key):
     import getpass
-    if not re.fullmatch(r"[A-Za-z0-9_\-]{20,200}", key):
-        raise RuntimeError("That doesn't look like a Gemini API key.")
+    key = key.strip()
+    # Google has more than one key format; accept any plain ASCII token (Test checks it for real).
+    # Quotes/backslashes are refused because the key is passed inside a quoted `security` command.
+    if not re.fullmatch(r"[\x21-\x7e]{20,400}", key) or '"' in key or "\\" in key:
+        raise RuntimeError("That doesn't look like an API key (check for spaces or missing characters).")
     # sent through stdin of `security -i`, so the key is not visible in the process list
     cmd = f'add-generic-password -U -a "{getpass.getuser()}" -s "{KEYCHAIN_SERVICE}" -w "{key}"\n'
     r = subprocess.run(["security", "-i"], input=cmd, capture_output=True, text=True)
@@ -926,7 +929,7 @@ class Updater:
         while True:
             if self.state not in ("downloading", "restarting"):
                 self.check()
-            time.sleep(6 * 3600)
+            time.sleep(30 * 60)
 
     def install(self, quit_app):
         """Download, verify, swap Meet.app in place, relaunch."""
@@ -1472,6 +1475,10 @@ box-shadow:0 0 0 1px rgba(255,255,255,.25) inset,0 10px 60px rgba(255,77,94,.5),
 .chip b{font-weight:600;color:var(--text);font-variant-numeric:tabular-nums}
 .cal{margin-top:18px;width:min(520px,100%);text-align:left;font-size:12.5px;color:var(--dim);background:rgba(255,255,255,.03);border:1px solid var(--edge);border-radius:14px;padding:14px}
 .cal ol{margin:6px 0 10px;padding-left:18px}.cal .row{display:flex;gap:8px;margin-top:8px}
+.updbar{position:fixed;top:18px;left:50%;transform:translateX(-50%);z-index:50;display:flex;align-items:center;gap:14px;padding:10px 10px 10px 18px;border-radius:999px;
+background:rgba(14,15,26,.96);border:1px solid var(--edge2);box-shadow:0 14px 40px rgba(0,0,0,.5),0 0 40px rgba(91,108,255,.35);font-size:13.5px;animation:drop .35s ease-out}
+.updbar b{color:#fff}.updbar span{color:var(--dim)}.updbar button{padding:7px 14px}
+@keyframes drop{from{transform:translate(-50%,-30px);opacity:0}}
 .updb{margin:0 10px;padding:10px 12px;border-radius:12px;display:flex;gap:8px;align-items:center;font-weight:600;color:#fff;background:linear-gradient(135deg,var(--blue),var(--violet));box-shadow:0 6px 20px rgba(91,108,255,.3)}
 .updb.busy{background:var(--glass2);color:var(--dim);box-shadow:none;font-weight:500}.upderr{margin:4px 14px 0;font-size:11.5px;color:#ff8a96}
 .gear{margin:6px 10px 12px;padding:9px 12px;border-radius:12px;color:var(--dim);display:flex;gap:8px;align-items:center}
@@ -1614,11 +1621,14 @@ async function openSettings(){view="settings";sel=null;lastList="";loadList();do
 }
 let updState="";
 async function renderUpd(){const u=await api().update_status();const sig=JSON.stringify(u);if(sig===updState)return;updState=sig;const el=$("upd");
+  const bar=$("updbar");if(bar&&u.state!=="available")bar.remove();
+  let later="";try{later=localStorage.getItem("meet.later")||""}catch(e){}
+  if(u.state==="available"&&later!==u.latest&&!$("updbar")){document.body.insertAdjacentHTML("beforeend",`<div class="updbar" id="updbar"><b>New version ${esc(u.latest)}</b><span>is ready · takes ~20 s, Meet restarts</span><button class="go" onclick="installUpdate()">Update now</button><button onclick="try{localStorage.setItem('meet.later','${esc(u.latest)}')}catch(e){};this.parentElement.remove()">Later</button></div>`)}
   if(u.state==="available")el.innerHTML=`<div class="updb" onclick="installUpdate()">↑ Update to ${esc(u.latest)}</div>`;
   else if(u.state==="downloading"||u.state==="restarting")el.innerHTML=`<div class="updb busy">Updating… Meet will restart</div>`;
   else if(u.state==="failed")el.innerHTML=`<div class="updb" onclick="installUpdate()">↑ Retry update</div><div class="upderr">${esc(u.error)}</div>`;
   else el.innerHTML=""}
-async function installUpdate(){const r=await api().install_update();if(!r.ok){alertBox(r.error);return}updState="";renderUpd()}
+async function installUpdate(){const b=$("updbar");if(b)b.remove();const r=await api().install_update();if(!r.ok){alertBox(r.error);return}updState="";renderUpd()}
 async function checkUpdate(){const b=event&&event.target;if(b){b.disabled=true;b.textContent="Checking…"}
   await api().check_update();updState="";await renderUpd();if(view==="settings"){await openSettings();const t=new Date().toLocaleTimeString("lt-LT",{hour:"2-digit",minute:"2-digit"});
   const sp=document.querySelector(".set .conn .ct span");if(sp)sp.textContent+=` · checked ${t}`}}

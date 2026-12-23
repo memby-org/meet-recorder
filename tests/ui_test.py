@@ -196,6 +196,15 @@ with sync_playwright() as p:
     check(not m.load_meta(mid).get("folder"), "deleting a folder moves its meetings back to Inbox")
     page.click(f".item[data-id='{mid}']")
 
+    print("Update banner")
+    api._upd.state, api._upd.latest = "available", "9.9.9"
+    page.evaluate("updState='';renderUpd()")
+    page.wait_for_selector("#updbar", timeout=5000)
+    check("9.9.9" in page.inner_text("#updbar"), "new version shows a banner at the top")
+    page.click("#updbar >> text=Later")
+    check(page.query_selector("#updbar") is None, "Later hides the banner")
+    api._upd.state = "current"
+
     print("Settings")
     page.click(".gear")
     page.wait_for_selector(".set h1", timeout=5000)
