@@ -869,7 +869,9 @@ class Calendar:
             for ev in self.events:
                 st, en = datetime.fromisoformat(ev["start"]), datetime.fromisoformat(ev["end"])
                 live = (st - now).total_seconds() <= 60 and now < en and (now - st).total_seconds() < 15 * 60
-                if live and ev["uid"] not in self.dismissed and ev["uid"] not in self.recorded:
+                if live and ev["uid"] not in self.dismissed and ev["uid"] not in self.recorded \
+                        and not any((load_meta(p.stem) or {}).get("event", {}).get("uid") == ev["uid"]
+                                    for p in NOTES.glob("*.json")):
                     return ev
         return None
 
@@ -1126,7 +1128,7 @@ class Api:
         r = self._rec.start(ev["title"])
         if r.get("ok"):
             self._cal.recorded.add(uid)
-            update_meta(r["id"], event=ev)
+            update_meta(r["id"], event={"uid": ev["uid"], "title": ev["title"], "start": ev["start"], "end": ev["end"]})
         return r
 
     def dismiss_event(self, uid):
@@ -1336,10 +1338,27 @@ class Api:
 
     def calendar(self):
         now = datetime.now().isoformat(timespec="minutes")
+        today = now[:10]
         with self._cal.lock:
-            evs = [e for e in self._cal.events if e["end"] > now][:6]
-        return {"connected": bool(self._cal.url), "error": self._cal.error,
-                "events": [{**e, "recorded": e["uid"] in self._cal.recorded} for e in evs]}
+            evs = list(self._cal.events)
+        # which meeting was recorded from which calendar event
+        by_uid = {}
+        for p in NOTES.glob("*.json"):
+            meta = load_meta(p.stem) or {}
+            uid = (meta.get("event") or {}).get("uid")
+            if uid:
+                by_uid[uid] = {"id": meta["id"], "status": meta.get("status")}
+        out, future = [], 0
+        for e in evs:
+            state = "past" if e["end"] <= now else ("live" if e["start"] <= now else "upcoming")
+            if state == "past" and e["start"][:10] != today:
+                continue
+            if state == "upcoming":
+                future += 1
+                if future > 8:
+                    continue
+            out.append({**e, "state": state, "meeting": by_uid.get(e["uid"])})
+        return {"connected": bool(self._cal.url), "error": self._cal.error, "events": out}
 
     def set_calendar(self, url):
         url = (url or "").strip()
@@ -1436,6 +1455,17 @@ box-shadow:0 0 0 1px rgba(255,255,255,.25) inset,0 10px 60px rgba(255,77,94,.5),
 .compose{display:flex;gap:8px;width:min(520px,100%);padding:6px;border:1px solid var(--edge);border-radius:999px;background:rgba(255,255,255,.04)}
 .compose input{border:0;background:transparent;box-shadow:none;padding-left:16px}
 .chips{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;margin-top:22px;max-width:640px}
+.agenda{width:min(560px,100%);margin-top:26px;text-align:left}
+.agd{font-size:11px;color:var(--muted);font-weight:600;letter-spacing:.06em;text-transform:uppercase;margin:16px 4px 6px}
+.ev{display:flex;align-items:center;gap:12px;padding:9px 12px;border-radius:12px;border:1px solid transparent}
+.ev:hover{background:rgba(255,255,255,.035);border-color:var(--edge)}
+.ev .tm{width:92px;flex-shrink:0;font-variant-numeric:tabular-nums;color:var(--dim);font-size:12.5px}
+.ev .tt{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--text)}
+.ev .st{font-size:12px;color:var(--muted);white-space:nowrap}
+.ev.past .tt,.ev.past .tm{color:var(--muted)}.ev.past .tt{text-decoration:none}
+.ev.live{border-color:rgba(255,77,94,.35);background:rgba(255,77,94,.07)}
+.ev.live .tm{color:#ff8a96;font-weight:600;width:auto;white-space:nowrap}.ev .lv{width:7px;height:7px;border-radius:50%;background:var(--rec);box-shadow:0 0 8px var(--rec);animation:pulse 1.4s infinite;flex-shrink:0}
+.ev button{padding:5px 12px;font-size:12px}.ev .ok{color:var(--ok);font-size:12px;margin:0;cursor:pointer}.ev .ok:hover{text-decoration:underline}
 .chip{display:inline-flex;align-items:center;gap:7px;padding:7px 13px;font-size:12.5px;color:var(--dim)}
 .chip:hover{color:var(--text)}.chip .ic{width:7px;height:7px;border-radius:50%;background:var(--blue);box-shadow:0 0 8px var(--blue)}
 .chip.now .ic{background:var(--rec);box-shadow:0 0 8px var(--rec)}.chip.done{opacity:.45}
@@ -1616,10 +1646,17 @@ function renderHome(){
       <div class="timer" id="t">${clock(Date.now()/1000-st.started)}</div><div class="hello" style="font-size:20px;margin-bottom:28px"><b id="recname" contenteditable="true" spellcheck="false" title="Click to rename" style="outline:none;border-radius:6px;padding:0 4px" onkeydown="if(event.key==='Enter'){event.preventDefault();this.blur()}" onblur="renameLive(this)">${esc(st.name)}</b> <span style="font-size:13px;color:var(--muted)">✎</span></div>
       <button class="stopb" onclick="stopRec()">Stop &amp; make notes</button><div class="hint">You can close this window — the pill on screen keeps showing the recording.</div></div>`;
     return}
-  const nowIso=new Date(Date.now()+6e4-new Date().getTimezoneOffset()*6e4).toISOString().slice(0,16);
-  const chips=evs.map(e=>{const now=e.start<=nowIso&&!e.recorded;
-    return `<button class="chip ${e.recorded?"done":""} ${now?"now":""}" ${e.recorded?"disabled":""} data-uid="${esc(e.uid)}" onclick="recEvent(this.dataset.uid)"><span class="ic"></span><b>${day(e.start)}${hm(e.start)}</b>${esc(e.title)}</button>`}).join("");
-  const calPart=cal.connected?(cal.error?`<div class="err">${esc(cal.error)} <a href="#" style="color:inherit" onclick="showCalForm=true;homeSig='';renderHome()">Fix link</a></div>`:(evs.length?`<div class="chips">${chips}</div>`:`<div class="hint">No meetings in your calendar for the next 7 days.</div>`))
+  const dayLabel=iso=>{const d=day(iso).trim();return d?(d==="Tomorrow"?"Tomorrow":new Date(iso.slice(0,10)+"T12:00").toLocaleDateString("en-GB",{weekday:"long",day:"numeric",month:"short"})):"Today"};
+  let agenda="",lastDay="";
+  for(const e of evs){const dl=dayLabel(e.start);if(dl!==lastDay){agenda+=`<div class="agd">${dl}</div>`;lastDay=dl}
+    const mt=e.meeting;const time=`${hm(e.start)}–${hm(e.end)}`;
+    let right="";
+    if(mt&&(mt.status==="recording"))right=`<span class="st" style="color:#ff8a96">● Recording</span>`;
+    else if(mt)right=`<span class="ok" data-id="${esc(mt.id)}" onclick="pick(this.dataset.id)">${mt.status==="done"?"✓ Notes":mt.status==="transcribing"?"Making notes…":"Open"}</span>`;
+    else if(e.state==="past")right=`<span class="st">Not recorded</span>`;
+    else right=`<button class="${e.state==="live"?"go":""}" data-uid="${esc(e.uid)}" onclick="recEvent(this.dataset.uid)">${e.state==="live"?"Record now":"Record"}</button>`;
+    agenda+=`<div class="ev ${e.state}">${e.state==="live"?`<span class="lv"></span>`:""}<span class="tm">${e.state==="live"?"Now · ":""}${time}</span><span class="tt">${esc(e.title)}</span>${right}</div>`}
+  const calPart=cal.connected?(cal.error?`<div class="err">${esc(cal.error)} <a href="#" style="color:inherit" onclick="showCalForm=true;homeSig='';renderHome()">Fix link</a></div>`:(evs.length?`<div class="agenda">${agenda}</div>`:`<div class="hint">No meetings in your calendar for the next 7 days.</div>`))
     :`<div class="chips"><button class="chip" onclick="showCalForm=true;homeSig='';renderHome()"><span class="ic"></span>Connect Google Calendar</button></div>`;
   const form=showCalForm?`<div class="cal">Google Calendar → <b>Settings</b> → pick your calendar → <b>Integrate calendar</b> → copy <b>Secret address in iCal format</b>.
       <div class="row"><input id="ics" placeholder="https://calendar.google.com/calendar/ical/…/basic.ics"><button class="go" onclick="saveCal()">Connect</button></div>

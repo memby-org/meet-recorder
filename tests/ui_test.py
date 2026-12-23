@@ -68,7 +68,14 @@ m.ensure_dirs()
 m.import_existing()
 
 rec, cal = m.Recorder(), m.Calendar()
-cal.events = [{"uid": "u1", "title": "Daily", "start": "2099-01-01T09:00", "end": "2099-01-01T09:15"}]
+from datetime import datetime as _dt, timedelta as _td
+_n = _dt.now()
+_f = lambda d: d.isoformat(timespec="minutes")
+cal.events = [
+    {"uid": "p1", "title": "Morning sync", "start": _f(_n.replace(hour=0, minute=5)), "end": _f(_n.replace(hour=0, minute=20))},
+    {"uid": "l1", "title": "Live 1on1", "start": _f(_n - _td(minutes=10)), "end": _f(_n + _td(minutes=20))},
+    {"uid": "u1", "title": "Daily", "start": _f(_n + _td(days=1)), "end": _f(_n + _td(days=1, minutes=15))},
+]
 api = m.Api(rec, cal)
 api.models = lambda: ["gemini-3.8-flash", "gemini-3.8-pro"]
 API_NAMES = [n for n in dir(api) if not n.startswith("_") and callable(getattr(api, n))]
@@ -127,7 +134,10 @@ with sync_playwright() as p:
     check("Paulius" in page.inner_text(".hello"), "greeting shows the user's name")
     check(page.is_visible(".newbtn"), "+ button visible next to search")
     check("old meeting" in page.inner_text("#list").lower(), "meetings from the old script are listed")
-    check("Daily" in page.inner_text(".chips"), "calendar chip shows upcoming meeting")
+    ag = page.inner_text(".agenda")
+    check("Daily" in ag and "tomorrow" in ag.lower(), "agenda shows tomorrow's meeting under Tomorrow")
+    check(page.query_selector(".ev.live") is not None and "Now" in page.inner_text(".ev.live"), "meeting happening now is marked live")
+    check("Not recorded" in page.inner_text(".ev.past") if _n.hour or _n.minute > 20 else True, "past meeting today shows Not recorded")
 
     print("Record")
     page.click(".newbtn")
