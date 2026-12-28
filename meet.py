@@ -145,6 +145,26 @@ Rules: use the fewest speakers that fit the voices. Write each utterance once; n
 lines or invent speakers. Skip silence. A short meeting gets a short transcript.
 """
 
+PROMPT_HEAD = PROMPT[:PROMPT.index("Output Markdown")]
+NOTES_PROMPT = PROMPT_HEAD + """Output Markdown with exactly these sections (no transcript):
+# <short meeting title>
+## Summary
+3-5 bullet points.
+## Decisions
+Bullets. Write "None" if none.
+## Tasks
+Checklist: `- [ ] Task — owner — deadline` (use "?" when owner/deadline not stated).
+## Key discussion points
+Bullets grouped by topic.
+## Open questions
+Bullets.
+"""
+TRANSCRIPT_PROMPT = PROMPT_HEAD + """Output only the transcript, in Markdown, starting with the line "## Transcript".
+Verbatim, with timestamps [mm:ss] and speaker labels (real names if said, otherwise Speaker A, Speaker B...).
+Rules: use the fewest speakers that fit the voices. Write each utterance once; never repeat
+lines or invent speakers. Skip silence. A short meeting gets a short transcript.
+"""
+
 
 # ---------- storage ----------
 
@@ -361,17 +381,40 @@ def transcribe(audio):
         f = client.files.get(name=f.name)
     if f.state and f.state.name == "FAILED":
         raise RuntimeError("Gemini failed to process the audio.")
-    try:
-        resp = client.models.generate_content(model=MODEL, contents=[f, PROMPT.replace("{me}", ME)],
+    def ask(prompt):
+        resp = client.models.generate_content(model=MODEL, contents=[f, prompt.replace("{me}", ME)],
             config=types.GenerateContentConfig(max_output_tokens=65536))
+        text = (resp.text or "").strip()
+        if text:
+            return text
+        # say why: finish reason (e.g. MAX_TOKENS, SAFETY, RECITATION) and any block reason
+        cand = (getattr(resp, "candidates", None) or [None])[0]
+        reason = getattr(getattr(cand, "finish_reason", None), "name", None) or getattr(cand, "finish_reason", None)
+        fb = getattr(resp, "prompt_feedback", None)
+        block = getattr(getattr(fb, "block_reason", None), "name", None) if fb else None
+        usage = getattr(resp, "usage_metadata", None)
+        used = getattr(usage, "candidates_token_count", None) if usage else None
+        raise RuntimeError("Gemini returned no answer"
+                           + (f" (reason: {reason}" if reason else " (no reason given")
+                           + (f", blocked: {block}" if block else "")
+                           + (f", {used} tokens used" if used else "") + ").")
+
+    try:
+        # Two smaller requests instead of one huge one: long meetings no longer run out of answer space,
+        # and the notes survive even if the transcript fails.
+        notes = ask(NOTES_PROMPT)
+        try:
+            transcript = ask(TRANSCRIPT_PROMPT)
+            if not transcript.lstrip().startswith("## "):
+                transcript = "## Transcript\n" + transcript
+        except Exception as e:
+            transcript = f"## Transcript\n(The transcript could not be made: {e} Click Transcribe to try again.)"
     finally:
         try:
             client.files.delete(name=f.name)
         except Exception:
             pass
-    if not resp.text:
-        raise RuntimeError("Gemini returned no text.")
-    return dedupe(resp.text)
+    return dedupe(notes.rstrip() + "\n\n" + transcript.strip() + "\n")
 
 
 # ---------- app logic ----------
@@ -1464,7 +1507,10 @@ input::placeholder{color:var(--muted)}input:focus{border-color:var(--edge2);box-
 .s-recording,.s-failed{background:var(--rec)}.s-transcribing,.s-stopped{background:var(--warn)}
 .s-transcribing,.s-recording{animation:pulse 1.4s ease-in-out infinite}@keyframes pulse{50%{opacity:.3}}
 .player{position:sticky;top:14px;z-index:5;display:flex;align-items:center;gap:12px;padding:10px 14px 10px 10px;margin:0 0 26px;border-radius:999px;
-background:rgba(14,15,24,.82);border:1px solid var(--edge2);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);box-shadow:0 10px 30px rgba(0,0,0,.35)}
+background:#10111c;border:1px solid var(--edge2);box-shadow:0 10px 30px rgba(0,0,0,.45)}
+.player::before{content:"";position:absolute;z-index:-1;left:-2000px;right:-2000px;top:-48px;bottom:-28px;pointer-events:none;
+background:rgba(10,11,19,.78);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);
+-webkit-mask-image:linear-gradient(180deg,#000 0%,#000 70%,transparent 100%);mask-image:linear-gradient(180deg,#000 0%,#000 70%,transparent 100%)}
 .pp{width:36px;height:36px;padding:0;border:0;border-radius:50%;display:flex;align-items:center;justify-content:center;background:linear-gradient(135deg,var(--blue),var(--violet));color:#fff;font-size:13px;flex-shrink:0}
 .bar{flex:1;height:6px;border-radius:9px;background:rgba(255,255,255,.08);position:relative;cursor:pointer}.bar:hover{height:8px}
 .fill{position:absolute;inset:0 auto 0 0;width:0;border-radius:9px;background:linear-gradient(90deg,var(--blue),var(--violet))}
