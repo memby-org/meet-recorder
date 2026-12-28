@@ -168,6 +168,16 @@ with sync_playwright() as p:
     meta = m.load_meta(mid)
     check(meta["audio_seconds"]["mic"] > 2 and meta["audio_seconds"]["call"] > 2, "both mic and call audio recorded")
 
+    print("Re-transcribe")
+    page.click("text=Re-transcribe")
+    check(page.is_visible("text=Replace notes? Click again"), "Re-transcribe asks to click again first")
+    page.click("text=Replace notes? Click again")
+    page.wait_for_selector("text=Copy summary", timeout=30000)
+    time.sleep(1.5)
+    page.wait_for_selector("text=Copy summary", timeout=30000)
+    check((m.LOGS / f"{mid}.previous.md").exists(), "Re-transcribe keeps the previous notes")
+    check(m.load_meta(mid)["status"] == "done", "Re-transcribe makes new notes")
+
     print("Copy")
     page.click("text=Copy summary")
     time.sleep(0.5)

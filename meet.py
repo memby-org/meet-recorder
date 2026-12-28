@@ -1318,6 +1318,11 @@ class Api:
 
     def retry(self, mid, force=False):
         mid = safe_id(mid)
+        if not (REC / f"{mid}.m4a").exists():
+            return {"ok": False, "error": "The recording was deleted, so it can't be transcribed again."}
+        old = NOTES / f"{mid}.md"
+        if old.exists():  # keep the previous notes in case the new ones are worse
+            shutil.copy2(old, LOGS / f"{mid}.previous.md")
         update_meta(mid, force=bool(force))
         return self._rec.process(mid)
 
@@ -1830,7 +1835,7 @@ async function loadDoc(){
   else if(m.status==="failed"||m.status==="stopped")note=`<div class="note"><div class="err" style="margin:0">${esc(m.error||"Not transcribed yet.")}</div>${m.has_audio?`<button class="go" onclick="retry()">Transcribe</button>${/no audio|silent/i.test(m.error||"")?`<button style="margin-left:8px" onclick="retry(true)">Make notes anyway</button>`:""}`:""}</div>`;
   const keep=$("pl")&&$("pl").dataset.mid===sel&&m.audio_url?$("pl"):null;
   $("main").innerHTML=`<div class="doc"><div id="plslot"></div><div class="head"><h1 id="h" contenteditable="true" spellcheck="false" title="Click to rename" onkeydown="if(event.key==='Enter'){event.preventDefault();this.blur()}" onblur="rename(this)">${esc(m.name)}</h1>
-    <div class="actions">${m.html?`<button class="go" onclick="copyNotes(this,'summary')">Copy summary &amp; tasks</button><button class="cbtn" onclick="copyMenu(this)">Copy ▾</button>`:""}<button class="fbtn" onclick="folderMenu(this)">📁 ${esc((folders.find(f=>f.id===m.folder)||{name:"Inbox"}).name)} ▾</button><button onclick="api().reveal(sel)">Finder</button><button class="del" onclick="askDelete(${m.has_audio},${!!m.html})">Delete</button></div></div><div id="delbox"></div>
+    <div class="actions">${m.html?`<button class="go" onclick="copyNotes(this,'summary')">Copy summary &amp; tasks</button><button class="cbtn" onclick="copyMenu(this)">Copy ▾</button>`:""}<button class="fbtn" onclick="folderMenu(this)">📁 ${esc((folders.find(f=>f.id===m.folder)||{name:"Inbox"}).name)} ▾</button>${m.has_audio&&m.html?`<button onclick="retranscribe(this)">Re-transcribe</button>`:""}<button onclick="api().reveal(sel)">Finder</button><button class="del" onclick="askDelete(${m.has_audio},${!!m.html})">Delete</button></div></div><div id="delbox"></div>
     <div class="sub">${when(m.started)}${m.duration?" · "+clock(m.duration):""}${m.model?" · "+esc(m.model):""}</div>${note}<div class="body">${m.html||""}</div></div>`;
   if(keep)$("plslot").replaceWith(keep);
   else if(m.audio_url&&m.status!=="recording")$("plslot").replaceWith(makePlayer(m.audio_url,sel));
@@ -1854,6 +1859,8 @@ function askDelete(audio,notes){$("delbox").innerHTML=`<div class="note delask">
 async function doDelete(what){const r=await api().delete(sel,what);if(!r.ok){$("delbox").innerHTML=`<div class="note"><div class="err" style="margin:0">${esc(r.error)}</div></div>`;return}
   const p=$("pl");if(p){const a=p.querySelector("audio");if(a)a.pause();p.remove()}
   if(what==="all"){sel=null;lastList="";goHome()}else{lastDoc="";lastList="";tick()}}
+function retranscribe(btn){if(btn.dataset.sure){retry();return}btn.dataset.sure=1;btn.textContent="Replace notes? Click again";btn.classList.add("go");
+  setTimeout(()=>{if(btn.isConnected){delete btn.dataset.sure;btn.textContent="Re-transcribe";btn.classList.remove("go")}},4000)}
 async function retry(force){await api().retry(sel,!!force);lastDoc="";await tick()}
 async function rename(el){const n=el.textContent.trim();if(n){await api().rename(sel,n);lastDoc="";lastList="";tick()}}
 async function copyNotes(b,part){const t=b.innerHTML;await api().copy(sel,part);b.textContent="Copied ✓";setTimeout(()=>b.innerHTML=t,1500)}
