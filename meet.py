@@ -368,6 +368,16 @@ def loudness(path):
     return float(m.group(1)) if m else -91.0
 
 
+def audio_len(path):
+    """Length of an audio file in seconds (0 if unknown)."""
+    try:
+        out = subprocess.run([FFMPEG, "-i", str(path)], capture_output=True, text=True).stderr
+        h, m, sec = re.search(r"Duration: (\d+):(\d+):([\d.]+)", out).groups()
+        return int(h) * 3600 + int(m) * 60 + float(sec)
+    except Exception:
+        return 0
+
+
 def transcribe(audio):
     from google import genai
     from google.genai import types
@@ -381,11 +391,15 @@ def transcribe(audio):
         f = client.files.get(name=f.name)
     if f.state and f.state.name == "FAILED":
         raise RuntimeError("Gemini failed to process the audio.")
-    def ask(prompt):
+    def ask(prompt, cut=None):
         resp = client.models.generate_content(model=MODEL, contents=[f, prompt.replace("{me}", ME)],
             config=types.GenerateContentConfig(max_output_tokens=65536))
         text = (resp.text or "").strip()
         if text:
+            if cut is not None:
+                cand = (getattr(resp, "candidates", None) or [None])[0]
+                r = getattr(getattr(cand, "finish_reason", None), "name", None)
+                cut.append(r == "MAX_TOKENS")
             return text
         # say why: finish reason (e.g. MAX_TOKENS, SAFETY, RECITATION) and any block reason
         cand = (getattr(resp, "candidates", None) or [None])[0]
@@ -405,6 +419,23 @@ def transcribe(audio):
         notes = ask(NOTES_PROMPT)
         try:
             transcript = ask(TRANSCRIPT_PROMPT)
+            # Gemini can stop mid-meeting when it runs out of answer space: continue from the last timestamp.
+            total = audio_len(audio)
+            for _ in range(6):
+                stamps = re.findall(r"\[(\d{1,3}):(\d{2})\]", transcript)
+                last = int(stamps[-1][0]) * 60 + int(stamps[-1][1]) if stamps else 0
+                if not stamps or (total and last >= total - 45):
+                    break
+                cut = []
+                more = ask(TRANSCRIPT_PROMPT + f"\nThe transcript up to [{last//60:02d}:{last%60:02d}] is already done. "
+                           f"Continue the transcript from [{last//60:02d}:{last%60:02d}] to the end of the recording. "
+                           "Output only the new lines, without the heading.", cut)
+                lines = [l for l in more.splitlines() if not l.startswith("## ")]
+                new = [l for l in lines if (m := re.match(r"\s*\[(\d{1,3}):(\d{2})\]", l)) is None
+                       or int(m[1]) * 60 + int(m[2]) > last]
+                if not any(re.match(r"\s*\[", l) for l in new):
+                    break
+                transcript = transcript.rstrip() + "\n" + "\n".join(new).strip()
             if not transcript.lstrip().startswith("## "):
                 transcript = "## Transcript\n" + transcript
         except Exception as e:
