@@ -1599,7 +1599,7 @@ box-shadow:0 0 0 1px rgba(255,255,255,.25) inset,0 10px 60px rgba(255,77,94,.5),
 .cal ol{margin:6px 0 10px;padding-left:18px}.cal .row{display:flex;gap:8px;margin-top:8px}
 .updbar{position:fixed;top:18px;left:50%;transform:translateX(-50%);z-index:50;display:flex;align-items:center;gap:14px;padding:10px 10px 10px 18px;border-radius:999px;
 background:rgba(14,15,26,.96);border:1px solid var(--edge2);box-shadow:0 14px 40px rgba(0,0,0,.5),0 0 40px rgba(91,108,255,.35);font-size:13.5px;animation:drop .35s ease-out}
-.updbar b{color:#fff}.updbar span{color:var(--dim)}.updbar button{padding:7px 14px}
+.updbar b{color:#fff}.updbar span{color:var(--dim)}.updbar b,.updbar span,.updbar button{white-space:nowrap;flex:none}.updbar{width:max-content;max-width:calc(100vw - 40px)}.updbar button{padding:7px 14px}
 @keyframes drop{from{transform:translate(-50%,-30px);opacity:0}}
 .updb{margin:0 10px;padding:10px 12px;border-radius:12px;display:flex;gap:8px;align-items:center;font-weight:600;color:#fff;background:linear-gradient(135deg,var(--blue),var(--violet));box-shadow:0 6px 20px rgba(91,108,255,.3)}
 .updb.busy{background:var(--glass2);color:var(--dim);box-shadow:none;font-weight:500}.upderr{margin:4px 14px 0;font-size:11.5px;color:#ff8a96}
@@ -1745,7 +1745,7 @@ let updState="";
 async function renderUpd(){const u=await api().update_status();const sig=JSON.stringify(u);if(sig===updState)return;updState=sig;const el=$("upd");
   const bar=$("updbar");if(bar&&u.state!=="available")bar.remove();
   let later="";try{later=localStorage.getItem("meet.later")||""}catch(e){}
-  if(u.state==="available"&&later!==u.latest&&!$("updbar")){document.body.insertAdjacentHTML("beforeend",`<div class="updbar" id="updbar"><b>New version ${esc(u.latest)}</b><span>is ready · takes ~20 s, Meet restarts</span><button class="go" onclick="installUpdate()">Update now</button><button onclick="try{localStorage.setItem('meet.later','${esc(u.latest)}')}catch(e){};this.parentElement.remove()">Later</button></div>`)}
+  if(u.state==="available"&&later!==u.latest&&!$("updbar")){document.body.insertAdjacentHTML("beforeend",`<div class="updbar" id="updbar"><b>New version ${esc(u.latest)}</b><span>is ready · ~20 s, Meet restarts</span><button class="go" onclick="installUpdate()">Update now</button><button onclick="try{localStorage.setItem('meet.later','${esc(u.latest)}')}catch(e){};this.parentElement.remove()">Later</button></div>`)}
   if(u.state==="available")el.innerHTML=`<div class="updb" onclick="installUpdate()">↑ Update to ${esc(u.latest)}</div>`;
   else if(u.state==="downloading"||u.state==="restarting")el.innerHTML=`<div class="updb busy">Updating… Meet will restart</div>`;
   else if(u.state==="failed")el.innerHTML=`<div class="updb" onclick="installUpdate()">↑ Retry update</div><div class="upderr">${esc(u.error)}</div>`;
@@ -1896,6 +1896,9 @@ window.addEventListener("pywebviewready",()=>{tick();setInterval(tick,1000)});
 </script></body></html>"""
 
 
+QUITTING = threading.Event()  # set when Meet is closing: background threads must stop touching windows/AppKit
+
+
 def menubar(rec, api):
     """Red '● 12:34' in the macOS menu bar + 'REC' Dock badge while recording."""
     try:
@@ -1930,7 +1933,7 @@ def menubar(rec, api):
 
     def apply(text, red, recording):
         item = ui.get("item")
-        if not item:
+        if not item or QUITTING.is_set():
             return
         if text is None:
             item.setVisible_(False)
@@ -1950,7 +1953,7 @@ def menubar(rec, api):
 
     AppHelper.callAfter(setup)
     last = object()
-    while True:
+    while not QUITTING.is_set():
         s = rec.state()
         if s["recording"]:
             args = (f"● {clock(time.time() - s['started'])}", True, True)
@@ -1958,7 +1961,7 @@ def menubar(rec, api):
             args = ("◌ Notes…", False, False)
         else:
             args = (None, False, False)
-        if args != last:
+        if args != last and not QUITTING.is_set():
             last = args
             AppHelper.callAfter(apply, *args)
         time.sleep(1)
@@ -1991,6 +1994,8 @@ def run_app():
     shown = {"v": False}
 
     def sync_pill():
+        if QUITTING.is_set():
+            return
         s = rec.state()
         want = s["recording"] or bool(s["transcribing"]) or cal.now_event() is not None
         if want != shown["v"]:
@@ -2000,6 +2005,7 @@ def run_app():
     rec.on_change = sync_pill
 
     def quit_app():
+        QUITTING.set()
         for w in list(webview.windows):
             try:
                 w.destroy()
@@ -2012,15 +2018,23 @@ def run_app():
     threading.Thread(target=cal.loop, args=(sync_pill,), daemon=True).start()
 
     def on_closed():
+        QUITTING.set()
         if rec.state()["recording"]:
             rec.stop(transcribe_after=False)  # keep the audio; transcribe it next time
         try:
             pill.destroy()
         except Exception:
             pass
+        # Exit hard: letting Python shut down normally while background threads still call into
+        # AppKit/WebKit is what crashed Meet on quit ("Meet quit unexpectedly").
+        threading.Timer(1.5, lambda: os._exit(0)).start()
 
     main.events.closed += on_closed
     webview.start(menubar, (rec, api))
+    QUITTING.set()
+    if rec.state()["recording"]:
+        rec.stop(transcribe_after=False)
+    os._exit(0)
 
 
 def run_cli(path):
@@ -2049,4 +2063,22 @@ if __name__ == "__main__":
     elif len(sys.argv) > 1:
         run_cli(sys.argv[1])
     else:
+        # Crash log: Python errors and hard crashes go to ~/Library/Logs/Meet/meet.log (send it when Meet crashes).
+        try:
+            import faulthandler, logging
+            logdir = Path.home() / "Library/Logs/Meet"
+            logdir.mkdir(parents=True, exist_ok=True)
+            lf = logdir / "meet.log"
+            if lf.exists() and lf.stat().st_size > 2_000_000:
+                lf.replace(logdir / "meet.old.log")
+            _log = open(lf, "a", buffering=1, encoding="utf-8")
+            _log.write(f"\n--- Meet {APP_VERSION} started {datetime.now().isoformat(timespec='seconds')} ---\n")
+            faulthandler.enable(file=_log, all_threads=True)
+            sys.stdout = sys.stderr = _log
+            def _hook(args):
+                import traceback
+                _log.write("Thread error:\n" + "".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback)))
+            threading.excepthook = _hook
+        except Exception:
+            pass
         run_app()
